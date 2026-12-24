@@ -72,9 +72,12 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            -IDEBuildingContinueBuildingAfterErrors=YES \
             build
 
+      # Runs even if the app build fails, so one run reports both results.
       - name: Run iOS unit tests
+        if: ${{ !cancelled() }}
         working-directory: ios
         run: |
           DEVICE_ID=$(xcrun simctl list devices available --json | python3 -c 'import json,sys; print(next(d["udid"] for k, v in json.load(sys.stdin)["devices"].items() if "iOS" in k for d in v if d["name"].startswith("iPhone")))')

@@ -117,7 +117,7 @@ private struct CameraScannerView: UIViewControllerRepresentable {
 
 private final class ScannerViewController:
     UIViewController,
-    AVCaptureMetadataOutputObjectsDelegate
+    @preconcurrency AVCaptureMetadataOutputObjectsDelegate
 {
     var onCode: ((String) -> Void)?
     var onUnavailable: (() -> Void)?
@@ -189,8 +189,8 @@ private final class ScannerViewController:
         self.preview = preview
         configured = true
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.session.startRunning()
+        DispatchQueue.global(qos: .userInitiated).async { [session] in
+            session.startRunning()
         }
     }
 

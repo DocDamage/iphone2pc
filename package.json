@@ -121,6 +121,9 @@
   "overrides": {
     "brace-expansion": "$brace-expansion",
     "minimatch@>=7 <11.0.8": "^11.0.22",
+    "readdir-glob": {
+      "minimatch": "^11.0.22"
+    },
     "semver@>=7 <7.8.6": "^7.8.6",
     "tar": "^8.2.0"
   }

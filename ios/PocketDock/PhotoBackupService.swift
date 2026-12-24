@@ -173,9 +173,12 @@ actor PhotoBackupService {
                 "Automatic backup paused because the iPhone is too warm."
             )
         }
-        UIDevice.current.isBatteryMonitoringEnabled = true
+        let unplugged = await MainActor.run {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            return UIDevice.current.batteryState == .unplugged
+        }
         if preferences.pauseOnBattery || schedule.pauseOnBattery == true,
-           UIDevice.current.batteryState == .unplugged {
+           unplugged {
             throw PocketDockError.server(
                 "Automatic backup is waiting until the iPhone is charging."
             )

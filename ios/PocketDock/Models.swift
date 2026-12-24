@@ -31,7 +31,7 @@ struct SavedConnection: Codable, Equatable, Sendable {
         self.deviceId = deviceId
     }
 
-    init(pairingURL: URL) throws {
+    @MainActor init(pairingURL: URL) throws {
         guard
             let components = URLComponents(url: pairingURL, resolvingAgainstBaseURL: false),
             let keyText = components.fragment?

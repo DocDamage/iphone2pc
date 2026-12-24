@@ -47,9 +47,10 @@ actor PocketDockClient {
         guard status.requiresPairing else {
             throw PocketDockError.server("This is not a compatible PocketDock connection.")
         }
+        let deviceName = await UIDevice.current.name
         let body: [String: Any] = [
             "pin": digits,
-            "deviceName": UIDevice.current.name,
+            "deviceName": deviceName,
             "deviceId": connection.deviceId.uuidString,
             "platform": "ios"
         ]

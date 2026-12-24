@@ -9,9 +9,9 @@ private enum PocketDockIntentQueue {
 }
 
 struct SendToPCIntent: AppIntent {
-    static var title: LocalizedStringResource = "Send Files to PC"
-    static var description = IntentDescription("Open PocketDock’s protected send queue.")
-    static var openAppWhenRun = true
+    static let title: LocalizedStringResource = "Send Files to PC"
+    static let description = IntentDescription("Open PocketDock’s protected send queue.")
+    static let openAppWhenRun = true
 
     func perform() async throws -> some IntentResult {
         PocketDockIntentQueue.enqueue("send")
@@ -20,20 +20,20 @@ struct SendToPCIntent: AppIntent {
 }
 
 struct BackupNowIntent: AppIntent {
-    static var title: LocalizedStringResource = "Back Up iPhone Now"
-    static var description = IntentDescription("Run the configured PocketDock photo backup.")
-    static var openAppWhenRun = true
+    static let title: LocalizedStringResource = "Back Up iPhone Now"
+    static let description = IntentDescription("Run the configured PocketDock photo backup.")
+    static let openAppWhenRun = true
 
-    func perform() async throws -> some IntentResult {
+    func perform() async throws -> some IntentResult & ProvidesDialog {
         PocketDockIntentQueue.enqueue("backup")
         return .result(dialog: "Opening PocketDock to start the backup.")
     }
 }
 
 struct ConnectionDoctorIntent: AppIntent {
-    static var title: LocalizedStringResource = "Run Connection Doctor"
-    static var description = IntentDescription("Check the iPhone, network, encryption, and paired PC.")
-    static var openAppWhenRun = true
+    static let title: LocalizedStringResource = "Run Connection Doctor"
+    static let description = IntentDescription("Check the iPhone, network, encryption, and paired PC.")
+    static let openAppWhenRun = true
 
     func perform() async throws -> some IntentResult {
         PocketDockIntentQueue.enqueue("doctor")
@@ -42,8 +42,8 @@ struct ConnectionDoctorIntent: AppIntent {
 }
 
 struct OpenPocketDockDriveIntent: AppIntent {
-    static var title: LocalizedStringResource = "Open PocketDock Drive"
-    static var openAppWhenRun = true
+    static let title: LocalizedStringResource = "Open PocketDock Drive"
+    static let openAppWhenRun = true
 
     func perform() async throws -> some IntentResult {
         PocketDockIntentQueue.enqueue("drive")

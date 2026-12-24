@@ -2388,7 +2388,8 @@ final class AppModel: ObservableObject {
     private func registerBackgroundBackup() {
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: "com.docdamage.pocketdock.transfer",
-            using: nil
+            // The handler touches main-actor state, so it must run on the main queue.
+            using: .main
         ) { [weak self] task in
             guard let processingTask = task as? BGProcessingTask else {
                 task.setTaskCompleted(success: false)
@@ -2406,7 +2407,7 @@ final class AppModel: ObservableObject {
                 )
                 await self.photoBackup.schedule()
             }
-            processingTask.expirationHandler = {
+            processingTask.expirationHandler = { @Sendable in
                 operation.cancel()
             }
         }
