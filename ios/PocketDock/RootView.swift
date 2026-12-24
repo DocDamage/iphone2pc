@@ -52,6 +52,9 @@ struct RootView: View {
                     .presentationDetents([.medium, .large])
             }
         }
+        .sheet(item: $model.syncPreview) { preview in
+            SyncPreviewView(preview: preview)
+        }
         .onOpenURL { url in
             acceptPairingLink(url.absoluteString)
         }
@@ -715,6 +718,12 @@ struct RootView: View {
                         } label: {
                             Label("Choose Files Folder", systemImage: "folder")
                         }
+                        Button {
+                            Task { await model.previewSync(profile) }
+                        } label: {
+                            Label("Preview Changes", systemImage: "list.bullet.rectangle")
+                        }
+                        .disabled(model.syncFolderNames[profile.id] == nil)
                         Button {
                             Task { await model.runSync(profile) }
                         } label: {

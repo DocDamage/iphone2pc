@@ -789,6 +789,12 @@ private struct MobileSyncManagementView: View {
                         Label("Choose Files Folder", systemImage: "folder")
                     }
                     Button {
+                        Task { await model.previewSync(profile) }
+                    } label: {
+                        Label("Preview Changes", systemImage: "list.bullet.rectangle")
+                    }
+                    .disabled(model.syncFolderNames[profile.id] == nil)
+                    Button {
                         Task { await model.runSync(profile) }
                     } label: {
                         Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")

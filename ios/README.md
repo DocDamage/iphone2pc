@@ -73,3 +73,9 @@ The Chrome companion uses the same iPhone interaction language, opens the iOS sh
 supported, reports offline state, and automatically pairs from the complete QR URL.
 Native is recommended for large or
 background work, sync, multi-PC, Keychain, and remote mode.
+
+## Tests
+
+`PocketDockTests` covers sync decisions, request signing, and retry rules. Run it with
+`xcodebuild -project PocketDock.xcodeproj -scheme PocketDockTests -destination "platform=iOS Simulator,name=<iPhone>" test`.
+CI runs it on macOS.

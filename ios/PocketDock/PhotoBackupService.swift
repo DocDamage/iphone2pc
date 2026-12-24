@@ -47,8 +47,8 @@ actor PhotoBackupService {
         guard preferences.enabled else {
             throw PocketDockError.server("Automatic Camera Roll backup is disabled.")
         }
-        try await checkConditions(preferences)
         let schedule = try await client.backupSchedule()
+        try await checkConditions(preferences, schedule: schedule)
         guard schedule.allowedNow else {
             throw PocketDockError.server(
                 "Automatic backup is waiting for the PC schedule (\(schedule.start)–\(schedule.end))."
@@ -92,8 +92,8 @@ actor PhotoBackupService {
 
         for asset in selected {
             try Task.checkCancellation()
-            try await checkConditions(preferences)
             let activeSchedule = try await client.backupSchedule()
+            try await checkConditions(preferences, schedule: activeSchedule)
             guard activeSchedule.allowedNow else {
                 throw PocketDockError.server(
                     "Automatic backup paused at the end of the PC backup window."
@@ -162,7 +162,11 @@ actor PhotoBackupService {
         }
     }
 
-    private func checkConditions(_ preferences: BackupPreferences) async throws {
+    /// Pauses when either this iPhone's preferences or the PC's settings ask for it.
+    private func checkConditions(
+        _ preferences: BackupPreferences,
+        schedule: PCStatus.BackupSchedule
+    ) async throws {
         if ProcessInfo.processInfo.thermalState == .serious ||
             ProcessInfo.processInfo.thermalState == .critical {
             throw PocketDockError.server(
@@ -170,7 +174,7 @@ actor PhotoBackupService {
             )
         }
         UIDevice.current.isBatteryMonitoringEnabled = true
-        if preferences.pauseOnBattery,
+        if preferences.pauseOnBattery || schedule.pauseOnBattery == true,
            UIDevice.current.batteryState == .unplugged {
             throw PocketDockError.server(
                 "Automatic backup is waiting until the iPhone is charging."
@@ -180,7 +184,8 @@ actor PhotoBackupService {
         guard network.connected else {
             throw PocketDockError.server("Automatic backup is waiting for a network.")
         }
-        if preferences.pauseOnConstrainedNetwork && (network.expensive || network.constrained) {
+        if preferences.pauseOnConstrainedNetwork || schedule.pauseOnMeteredNetwork == true,
+           (network.expensive || network.constrained) {
             throw PocketDockError.server(
                 "Automatic backup is paused on this cellular or constrained network."
             )

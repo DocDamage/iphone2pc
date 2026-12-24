@@ -122,10 +122,10 @@ private final class DriveItem: NSObject, NSFileProviderItem {
         return parent.isEmpty ? .rootContainer : FileProviderExtension.identifier(for: parent)
     }
     var filename: String { entry?.name ?? "PocketDock Drive" }
-    var typeIdentifier: String {
-        entry?.kind == "folder"
-            ? UTType.folder.identifier
-            : UTType(mimeType: entry?.mimeType ?? "")?.identifier ?? UTType.data.identifier
+    var contentType: UTType {
+        entry == nil || entry?.kind == "folder"
+            ? .folder
+            : UTType(mimeType: entry?.mimeType ?? "") ?? .data
     }
     var documentSize: NSNumber? { entry?.kind == "file" ? NSNumber(value: entry?.size ?? 0) : nil }
     var capabilities: NSFileProviderItemCapabilities {
@@ -154,7 +154,10 @@ private final class DriveEnumerator: NSObject, NSFileProviderEnumerator {
         for observer: NSFileProviderEnumerationObserver,
         startingAt page: NSFileProviderPage
     ) {
+        let callback = Callback(call: observer)
+        let (path, client) = (self.path, self.client)
         Task {
+            let observer = callback.call
             do {
                 guard let client else { throw CocoaError(.fileReadNoPermission) }
                 let entries = try await client.list(path: path)
@@ -172,13 +175,14 @@ private final class DriveEnumerator: NSObject, NSFileProviderEnumerator {
 private actor DriveClient {
     private var connection: BridgeConnection
     private let decoder = JSONDecoder()
+    private var clockOffset: Double = 0
 
     init() throws {
         connection = try BridgeConnection.load()
     }
 
     func list(path: String) async throws -> [DriveEntry] {
-        let data = try await request("drive?path=\(path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")")
+        let data = try await request("drive?path=\(RequestSigner.queryValue(path))")
         return try decoder.decode([DriveEntry].self, from: data)
     }
 
@@ -190,7 +194,7 @@ private actor DriveClient {
         let chunkSize: Int64 = 4 * 1024 * 1024
         var offset: Int64 = 0
         while offset < size {
-            let route = "drive/file?path=\(path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")&offset=\(offset)&length=\(chunkSize)"
+            let route = "drive/file?path=\(RequestSigner.queryValue(path))&offset=\(offset)&length=\(chunkSize)"
             var request = try authorizedRequest(route)
             request.httpMethod = "GET"
             let (payload, response) = try await perform(request)
@@ -277,6 +281,7 @@ private actor DriveClient {
             )
             var chunkRequest = try authorizedRequest("uploads/\(upload.id.uuidString.lowercased())?offset=\(offset)")
             chunkRequest.httpMethod = "PUT"
+            chunkRequest.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             chunkRequest.setValue(
                 Data(nonce).base64EncodedString()
                     .replacingOccurrences(of: "+", with: "-")
@@ -336,16 +341,45 @@ private actor DriveClient {
     }
 
     private func perform(_ original: URLRequest) async throws -> (Data, URLResponse) {
+        let first = try await send(original)
+        guard (first.1 as? HTTPURLResponse)?.statusCode == 401 else { return first }
+        if !adjustClock(first.0) { try await reconnect() }
+        return try await send(original)
+    }
+
+    private func send(_ original: URLRequest) async throws -> (Data, URLResponse) {
         var request = original
         if let token = connection.token {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        let first = try await URLSession.shared.data(for: request)
-        guard (first.1 as? HTTPURLResponse)?.statusCode == 401 else { return first }
-        try await reconnect()
-        var retry = original
-        retry.setValue("Bearer \(connection.token ?? "")", forHTTPHeaderField: "Authorization")
-        return try await URLSession.shared.data(for: retry)
+        sign(&request)
+        return try await URLSession.shared.data(for: request)
+    }
+
+    private func sign(_ request: inout URLRequest) {
+        guard let url = request.url else { return }
+        let headers = RequestSigner.headers(
+            method: request.httpMethod ?? "GET",
+            target: RequestSigner.target(of: url),
+            body: request.httpBody,
+            // Only upload chunks are sent without JSON, and those are AES-GCM sealed.
+            sealed: request.httpBody != nil &&
+                request.value(forHTTPHeaderField: "Content-Type") != "application/json",
+            deviceKey: connection.transferKey,
+            timestamp: RequestSigner.timestamp(clockOffset: clockOffset)
+        )
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+    }
+
+    /// Follows the PC's clock when it rejects a request because this device's clock is off.
+    private func adjustClock(_ data: Data) -> Bool {
+        guard
+            let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+            body["code"] as? String == "CLOCK_SKEW",
+            let serverTime = (body["serverTime"] as? NSNumber)?.doubleValue
+        else { return false }
+        clockOffset = serverTime - Date().timeIntervalSince1970 * 1000
+        return true
     }
 
     private func reconnect() async throws {
@@ -360,6 +394,7 @@ private actor DriveClient {
             "deviceId": connection.deviceId.uuidString.lowercased(),
             "refreshToken": refreshToken
         ])
+        sign(&request)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw CocoaError(.fileReadNoPermission)
@@ -393,15 +428,20 @@ private actor DriveClient {
     }
 }
 
-final class FileProviderExtension: NSFileProviderReplicatedExtension {
+/// File Provider callbacks may be called from any thread, but the SDK does not mark them so.
+private struct Callback<Function>: @unchecked Sendable {
+    let call: Function
+}
+
+final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, @unchecked Sendable {
     private let client: DriveClient?
 
     required init(domain: NSFileProviderDomain) {
         client = try? DriveClient()
-        super.init(domain: domain)
+        super.init()
     }
 
-    override func invalidate() {}
+    func invalidate() {}
 
     static func identifier(for path: String) -> NSFileProviderItemIdentifier {
         NSFileProviderItemIdentifier(Data(path.utf8).base64EncodedString())
@@ -413,36 +453,38 @@ final class FileProviderExtension: NSFileProviderReplicatedExtension {
             .flatMap { String(data: $0, encoding: .utf8) } ?? ""
     }
 
-    override func item(
+    func item(
         for identifier: NSFileProviderItemIdentifier,
         request: NSFileProviderRequest,
         completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: 1)
+        let callback = Callback(call: completionHandler)
         Task {
             do {
                 guard let client else { throw CocoaError(.fileReadNoPermission) }
                 if identifier == .rootContainer {
-                    completionHandler(DriveItem(entry: nil, identifier: .rootContainer), nil)
+                    callback.call(DriveItem(entry: nil, identifier: .rootContainer), nil)
                 } else {
                     let path = Self.path(for: identifier)
                     let parent = (path as NSString).deletingLastPathComponent
                     let entry = try await client.list(path: parent).first { $0.relativePath == path }
-                    completionHandler(entry.map { DriveItem(entry: $0, identifier: identifier) }, nil)
+                    callback.call(entry.map { DriveItem(entry: $0, identifier: identifier) }, nil)
                 }
                 progress.completedUnitCount = 1
-            } catch { completionHandler(nil, error) }
+            } catch { callback.call(nil, error) }
         }
         return progress
     }
 
-    override func fetchContents(
+    func fetchContents(
         for itemIdentifier: NSFileProviderItemIdentifier,
         version requestedVersion: NSFileProviderItemVersion?,
         request: NSFileProviderRequest,
         completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: 1)
+        let callback = Callback(call: completionHandler)
         Task {
             do {
                 guard let client else { throw CocoaError(.fileReadNoPermission) }
@@ -452,22 +494,22 @@ final class FileProviderExtension: NSFileProviderReplicatedExtension {
                     throw CocoaError(.fileNoSuchFile)
                 }
                 let url = try await client.fetch(path: path, size: entry.size)
-                completionHandler(url, DriveItem(entry: entry, identifier: itemIdentifier), nil)
+                callback.call(url, DriveItem(entry: entry, identifier: itemIdentifier), nil)
                 progress.completedUnitCount = 1
-            } catch { completionHandler(nil, nil, error) }
+            } catch { callback.call(nil, nil, error) }
         }
         return progress
     }
 
-    override func enumerator(
+    func enumerator(
         for containerItemIdentifier: NSFileProviderItemIdentifier,
         request: NSFileProviderRequest
     ) throws -> NSFileProviderEnumerator {
         guard client != nil else { throw CocoaError(.fileReadNoPermission) }
-        DriveEnumerator(path: Self.path(for: containerItemIdentifier), client: client)
+        return DriveEnumerator(path: Self.path(for: containerItemIdentifier), client: client)
     }
 
-    override func createItem(
+    func createItem(
         basedOn itemTemplate: NSFileProviderItem,
         fields: NSFileProviderItemFields,
         contents url: URL?,
@@ -476,12 +518,14 @@ final class FileProviderExtension: NSFileProviderReplicatedExtension {
         completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: 1)
+        let callback = Callback(call: completionHandler)
+        let parent = Self.path(for: itemTemplate.parentItemIdentifier)
+        let path = [parent, itemTemplate.filename].filter { !$0.isEmpty }.joined(separator: "/")
+        let isFolder = itemTemplate.contentType == .folder
         Task {
             do {
                 guard let client else { throw CocoaError(.fileWriteNoPermission) }
-                let parent = Self.path(for: itemTemplate.parentItemIdentifier)
-                let path = [parent, itemTemplate.filename].filter { !$0.isEmpty }.joined(separator: "/")
-                if itemTemplate.contentType == .folder {
+                if isFolder {
                     try await client.createFolder(path: path)
                 } else if let url {
                     try await client.upload(contents: url, relativePath: path)
@@ -492,19 +536,19 @@ final class FileProviderExtension: NSFileProviderReplicatedExtension {
                 guard let entry = parentEntries.first(where: { $0.relativePath == path }) else {
                     throw CocoaError(.fileNoSuchFile)
                 }
-                completionHandler(
+                callback.call(
                     DriveItem(entry: entry, identifier: Self.identifier(for: path)),
                     [],
                     false,
                     nil
                 )
                 progress.completedUnitCount = 1
-            } catch { completionHandler(nil, fields, false, error) }
+            } catch { callback.call(nil, fields, false, error) }
         }
         return progress
     }
 
-    override func modifyItem(
+    func modifyItem(
         _ item: NSFileProviderItem,
         baseVersion version: NSFileProviderItemVersion,
         changedFields: NSFileProviderItemFields,
@@ -514,13 +558,16 @@ final class FileProviderExtension: NSFileProviderReplicatedExtension {
         completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: 1)
+        let callback = Callback(call: completionHandler)
+        let originalPath = Self.path(for: item.itemIdentifier)
+        let filename = item.filename
         Task {
             do {
                 guard let client else { throw CocoaError(.fileWriteNoPermission) }
-                var path = Self.path(for: item.itemIdentifier)
+                var path = originalPath
                 if changedFields.contains(.filename) {
-                    try await client.rename(path: path, name: item.filename)
-                    path = [((path as NSString).deletingLastPathComponent), item.filename]
+                    try await client.rename(path: path, name: filename)
+                    path = [((path as NSString).deletingLastPathComponent), filename]
                         .filter { !$0.isEmpty }
                         .joined(separator: "/")
                 }
@@ -530,19 +577,19 @@ final class FileProviderExtension: NSFileProviderReplicatedExtension {
                 }
                 let parent = (path as NSString).deletingLastPathComponent
                 let entry = try await client.list(path: parent).first { $0.relativePath == path }
-                completionHandler(
+                callback.call(
                     entry.map { DriveItem(entry: $0, identifier: Self.identifier(for: path)) },
                     [],
                     false,
                     nil
                 )
                 progress.completedUnitCount = 1
-            } catch { completionHandler(nil, changedFields, false, error) }
+            } catch { callback.call(nil, changedFields, false, error) }
         }
         return progress
     }
 
-    override func deleteItem(
+    func deleteItem(
         identifier: NSFileProviderItemIdentifier,
         baseVersion version: NSFileProviderItemVersion,
         options: NSFileProviderDeleteItemOptions,
@@ -550,13 +597,14 @@ final class FileProviderExtension: NSFileProviderReplicatedExtension {
         completionHandler: @escaping (Error?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: 1)
+        let callback = Callback(call: completionHandler)
         Task {
             do {
                 guard let client else { throw CocoaError(.fileWriteNoPermission) }
                 try await client.archive(path: Self.path(for: identifier))
-                completionHandler(nil)
+                callback.call(nil)
                 progress.completedUnitCount = 1
-            } catch { completionHandler(error) }
+            } catch { callback.call(error) }
         }
         return progress
     }

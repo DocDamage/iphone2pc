@@ -217,6 +217,9 @@ struct PCStatus: Codable, Sendable {
         let start: String
         let end: String
         let allowedNow: Bool
+        /// Missing on PCs that do not send their pause settings yet.
+        let pauseOnBattery: Bool?
+        let pauseOnMeteredNetwork: Bool?
     }
 
     let pcName: String

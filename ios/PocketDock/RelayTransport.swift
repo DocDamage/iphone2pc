@@ -77,7 +77,7 @@ actor RelayTransport {
     ) async throws -> RelayHTTPResponse {
         try connectIfNeeded()
         let key = try await forwardSecretKey()
-        guard let task else { throw PocketDockError.server("The relay is unavailable.") }
+        guard let task else { throw PocketDockRequestError.unreachable("The relay is unavailable.") }
         let id = UUID().uuidString.lowercased()
         let envelope = RelayRequestEnvelope(
             id: id,
@@ -121,12 +121,12 @@ actor RelayTransport {
         let continuations = pending.values
         pending.removeAll()
         for continuation in continuations {
-            continuation.resume(throwing: PocketDockError.server("The relay disconnected."))
+            continuation.resume(throwing: PocketDockRequestError.unreachable("The relay disconnected."))
         }
         let waiters = keyWaiters
         keyWaiters.removeAll()
         for waiter in waiters {
-            waiter.resume(throwing: PocketDockError.server("The secure relay session ended."))
+            waiter.resume(throwing: PocketDockRequestError.unreachable("The secure relay session ended."))
         }
     }
 
@@ -176,6 +176,9 @@ actor RelayTransport {
                 }
             } catch {
                 self.task = nil
+                // A new connection negotiates a new key; the old one would never be understood.
+                sessionKey = nil
+                ephemeralPrivateKey = nil
                 let continuations = pending.values
                 pending.removeAll()
                 for continuation in continuations {
@@ -193,7 +196,7 @@ actor RelayTransport {
 
     private func timeout(id: String) {
         if let continuation = pending.removeValue(forKey: id) {
-            continuation.resume(throwing: PocketDockError.server("The remote PC did not respond."))
+            continuation.resume(throwing: PocketDockRequestError.unreachable("The remote PC did not respond."))
         }
     }
 
@@ -211,7 +214,7 @@ actor RelayTransport {
     }
 
     private func publishKeyExchange() async throws {
-        guard let task else { throw PocketDockError.server("The relay is unavailable.") }
+        guard let task else { throw PocketDockRequestError.unreachable("The relay is unavailable.") }
         let privateKey = Curve25519.KeyAgreement.PrivateKey()
         ephemeralPrivateKey = privateKey
         sessionKey = nil
