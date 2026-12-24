@@ -144,13 +144,13 @@ actor PhotoBackupService {
             ? "Camera Roll is already backed up"
             : "\(state.completed) new items backed up and verified"
         progress(state)
-        schedule()
+        self.schedule()
     }
 
     private func write(resource: PHAssetResource, to destination: URL) async throws {
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true
-        try await withCheckedThrowingContinuation { continuation in
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             PHAssetResourceManager.default().writeData(
                 for: resource,
                 toFile: destination,
