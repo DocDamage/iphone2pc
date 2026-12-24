@@ -404,6 +404,19 @@
           platform: browserPlatform()
         })
       });
+      if (result.encryptedTransferKey && result.deviceId) {
+        const unwrappedBytes = await decryptChunk(
+          `device-key:${result.deviceId}`,
+          0,
+          result.encryptedTransferKey.plainLength,
+          result.encryptedTransferKey.iv,
+          base64UrlToBytes(result.encryptedTransferKey.payload)
+        );
+        const deviceTransferKey = new TextDecoder().decode(unwrappedBytes);
+        state.transferKey = deviceTransferKey;
+        state.importedKey = null;
+        localStorage.setItem(TRANSFER_KEY, deviceTransferKey);
+      }
       saveSession(result);
       setConnected(true);
       history.replaceState({}, "", location.pathname);

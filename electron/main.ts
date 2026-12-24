@@ -213,7 +213,10 @@ async function getSnapshot(): Promise<AppSnapshot> {
   };
 }
 
-async function getBackgroundServiceStatus(): Promise<BackgroundServiceStatus> {
+let cachedBackgroundServiceStatus: { value: BackgroundServiceStatus; expiresAt: number } | null = null;
+let musicRefreshTimer: NodeJS.Timeout | null = null;
+
+async function getBackgroundServiceStatus(forceRefresh = false): Promise<BackgroundServiceStatus> {
   if (process.platform !== "win32") {
     return {
       supported: false,
@@ -222,13 +225,18 @@ async function getBackgroundServiceStatus(): Promise<BackgroundServiceStatus> {
       detail: "The background agent is available in the Windows build."
     };
   }
+  const now = Date.now();
+  if (!forceRefresh && cachedBackgroundServiceStatus && cachedBackgroundServiceStatus.expiresAt > now) {
+    return cachedBackgroundServiceStatus.value;
+  }
+  let status: BackgroundServiceStatus;
   try {
     const { stdout } = await execFileAsync(
       "schtasks.exe",
       ["/Query", "/TN", "PocketDock Background Service", "/FO", "LIST"],
       { windowsHide: true, timeout: 10_000 }
     );
-    return {
+    status = {
       supported: true,
       installed: true,
       active: /Running|Ready/i.test(stdout),
@@ -237,13 +245,15 @@ async function getBackgroundServiceStatus(): Promise<BackgroundServiceStatus> {
         : "The Windows background agent starts automatically at sign-in."
     };
   } catch {
-    return {
+    status = {
       supported: true,
       installed: false,
       active: false,
       detail: "The Windows background agent is not installed."
     };
   }
+  cachedBackgroundServiceStatus = { value: status, expiresAt: now + 60_000 };
+  return status;
 }
 
 async function setBackgroundService(enabled: boolean): Promise<void> {
@@ -267,6 +277,7 @@ async function setBackgroundService(enabled: boolean): Promise<void> {
     { windowsHide: true, timeout: 120_000 }
   );
   await store.updateSettings({ backgroundServiceEnabled: enabled });
+  cachedBackgroundServiceStatus = null;
 }
 
 function configureClipboardWatcher(): void {
@@ -285,9 +296,69 @@ function configureClipboardWatcher(): void {
   clipboardWatcher.unref();
 }
 
+function buildEventDelta(event: TransferEvent): TransferEvent {
+  if (event.type === "upload-started" || event.type === "upload-progress") {
+    return event;
+  }
+  if (event.type === "upload-completed" || event.type === "upload-failed" || event.type === "upload-cancelled") {
+    const latestRecord = store.getHistory(1)[0];
+    return {
+      ...event,
+      patch: {
+        activeTransfers: transferService.getActiveTransfers(),
+        fileRequests: transferService.getFileRequests(),
+        fileRequestUploads: store.getFileRequestUploads()
+      },
+      upsertHistoryRecord: latestRecord
+    };
+  }
+  if (event.type === "clipboard-updated") {
+    return { ...event, patch: { clipboardEntries: store.getClipboardEntries() } };
+  }
+  if (event.type === "usb-updated") {
+    return { ...event, patch: { usbDevices: usbDeviceMonitor.getDevices() } };
+  }
+  if (event.type === "music-updated") {
+    return {
+      ...event,
+      patch: {
+        musicLibrary: musicLibraryService.getItems(),
+        phoneMusicLibraries: store.getPhoneMusicLibraries()
+      }
+    };
+  }
+  if (event.type === "connection-updated") {
+    const settings = store.getSettings();
+    return {
+      ...event,
+      patch: {
+        connection: transferService.getConnectionInfo(),
+        trustedDevices: store.getTrustedDevices().map((device) => ({
+          ...device,
+          tokenHash: ""
+        })),
+        remoteStatus: remoteBridge.getStatus(settings.remoteRelayUrl)
+      }
+    };
+  }
+  if (event.type === "share-updated") {
+    return {
+      ...event,
+      patch: {
+        sharedFiles: transferService.getSharedFiles(),
+        privateShareLinks: transferService.getPrivateShareLinks(),
+        fileRequests: transferService.getFileRequests(),
+        fileRequestUploads: store.getFileRequestUploads()
+      }
+    };
+  }
+  return event;
+}
+
 async function broadcast(event: TransferEvent): Promise<void> {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("pocketdock:event", event);
+    const enriched = buildEventDelta(event);
+    mainWindow.webContents.send("pocketdock:event", enriched);
     const active = transferService.getActiveTransfers();
     const total = active.reduce((sum, item) => sum + item.size, 0);
     const received = active.reduce((sum, item) => sum + item.received, 0);
@@ -296,9 +367,13 @@ async function broadcast(event: TransferEvent): Promise<void> {
     });
   }
   if (event.type === "upload-completed" && musicLibraryService) {
-    // Incoming recovered audio is already committed when this event fires. Refresh now so
-    // it appears without making the user wait for the next filesystem poll.
-    void musicLibraryService.refresh();
+    // Debounce music rescans so a large batch does not trigger N concurrent filesystem scans.
+    if (musicRefreshTimer) clearTimeout(musicRefreshTimer);
+    musicRefreshTimer = setTimeout(() => {
+      musicRefreshTimer = null;
+      void musicLibraryService.refresh();
+    }, 500);
+    musicRefreshTimer.unref();
   }
   if (event.type === "upload-completed" && store.getSettings().showNotifications) {
     const payload = event.payload as { fileName?: string; direction?: string } | undefined;
@@ -1493,9 +1568,10 @@ initializationPromise = app.whenReady().then(async () => {
       return port ? `http://127.0.0.1:${port}/` : null;
     },
     () => store.getRemoteIdentity(),
-    () => store.getTransferSecret(),
+    () => store.getPairingSecret(),
     () => transferService.getConnectionInfo().pin,
-    () => void broadcast({ type: "connection-updated" })
+    () => void broadcast({ type: "connection-updated" }),
+    (deviceId) => (deviceId ? store.getDeviceTransferKey(deviceId) : store.getPairingSecret())
   );
   diagnosticService = new DiagnosticService(
     store,

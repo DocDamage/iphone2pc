@@ -39,6 +39,7 @@ private struct RelayKeyExchangeEnvelope: Codable, Sendable {
     let type: String
     let version: Int
     let publicKey: String
+    let deviceId: String?
 }
 
 actor RelayTransport {
@@ -49,6 +50,7 @@ actor RelayTransport {
 
     private let url: URL
     private let rootKeyData: Data
+    private let deviceId: String?
     private var task: URLSessionWebSocketTask?
     private var pending: [String: CheckedContinuation<RelayHTTPResponse, Error>] = [:]
     private var receiveTask: Task<Void, Never>?
@@ -56,9 +58,10 @@ actor RelayTransport {
     private var sessionKey: SymmetricKey?
     private var keyWaiters: [CheckedContinuation<SymmetricKey, Error>] = []
 
-    init(url: URL, keyData: Data) {
+    init(url: URL, keyData: Data, deviceId: String? = nil) {
         self.url = url
         rootKeyData = keyData
+        self.deviceId = deviceId
     }
 
     deinit {
@@ -215,7 +218,8 @@ actor RelayTransport {
         let exchange = RelayKeyExchangeEnvelope(
             type: "key-exchange",
             version: 2,
-            publicKey: privateKey.publicKey.rawRepresentation.base64EncodedString()
+            publicKey: privateKey.publicKey.rawRepresentation.base64EncodedString(),
+            deviceId: deviceId
         )
         let encoded = try JSONEncoder().encode(exchange)
         guard let text = String(data: encoded, encoding: .utf8) else {

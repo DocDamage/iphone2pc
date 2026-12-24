@@ -43,3 +43,33 @@ jobs:
 
       - name: Audit build toolchain
         run: npm run verify:build-tools
+
+  verify-ios-simulator:
+    runs-on: macos-15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build iOS app for simulator (unsigned)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project PocketDock.xcodeproj \
+            -scheme PocketDock \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build

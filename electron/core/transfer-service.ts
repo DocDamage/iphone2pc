@@ -5,7 +5,6 @@ import { createReadStream } from "node:fs";
 import {
   access,
   appendFile,
-  copyFile,
   open,
   readFile,
   readdir,
@@ -24,6 +23,7 @@ import {
   contentDispositionFileName,
   ensureDirectory,
   getFileSize,
+  moveFileAcrossVolumes,
   resolveDestinationPath,
   sanitizeFileName,
   sanitizeRelativeDirectory,
@@ -38,6 +38,7 @@ import {
   sha256File
 } from "./crypto-utils.js";
 import { defaultDevicePermissions, StateStore } from "./store.js";
+import { RollingSpeedEstimator } from "./speed-estimator.js";
 import { SyncService } from "./sync-service.js";
 import type { ProductivityService } from "./productivity-service.js";
 import type {
@@ -351,8 +352,13 @@ function matchingRule(
 export class TransferService {
   private readonly pairing = new PairingManager();
   private readonly uploads = new Map<string, PendingUpload>();
+  private readonly uploadSpeedEstimators = new Map<string, RollingSpeedEstimator>();
   private readonly writingUploads = new Set<string>();
   private readonly fileRequestReservations = new Map<string, number>();
+  private readonly privateLinkGrants = new Map<
+    string,
+    { nextOffset: number; expiresAt: number }
+  >();
   private readonly stagingDirectory: string;
   private readonly fallbackDirectory: string;
   private server: http.Server | null = null;
@@ -545,7 +551,7 @@ export class TransferService {
     );
     await ensureDirectory(directory);
     const destination = await uniqueFilePath(path.join(directory, sanitizeFileName(upload.fileName)));
-    await rename(upload.pendingPath, destination);
+    await moveFileAcrossVolumes(upload.pendingPath, destination);
     const approved: FileRequestUpload = {
       ...upload,
       status: "approved",
@@ -622,7 +628,7 @@ export class TransferService {
         : null;
     return {
       running: Boolean(this.server),
-      url: baseUrl ? `${baseUrl}#key=${this.store.getTransferSecret()}` : null,
+      url: baseUrl ? `${baseUrl}#key=${this.store.getPairingSecret()}` : null,
       pin: this.pairing.getPin(),
       port: this.actualPort,
       addresses,
@@ -640,6 +646,8 @@ export class TransferService {
     const upload = this.uploads.get(id);
     if (!upload) return;
     upload.paused = true;
+    upload.speedBytesPerSecond = 0;
+    this.uploadSpeedEstimators.get(id)?.reset();
     await this.saveUpload(upload);
     this.emit({ type: "upload-progress", payload: this.toActiveTransfer(upload) });
   }
@@ -648,6 +656,7 @@ export class TransferService {
     const upload = this.uploads.get(id);
     if (!upload) return;
     upload.paused = false;
+    this.uploadSpeedEstimators.get(id)?.reset();
     await this.saveUpload(upload);
     this.emit({ type: "upload-progress", payload: this.toActiveTransfer(upload) });
   }
@@ -810,6 +819,13 @@ export class TransferService {
           this.store.getTrustedDevices().find((device) => device.id === deviceId)?.permissions ??
           defaultDevicePermissions()
       });
+      const deviceTransferKey = this.store.createDeviceTransferKey(deviceId);
+      const wrappedTransferKey = encryptTransferChunk(
+        this.store.getPairingSecret(),
+        `device-key:${deviceId}`,
+        0,
+        Buffer.from(deviceTransferKey, "utf8")
+      );
       this.setSessionCookie(response, paired.token);
       response.json({
         token: paired.token,
@@ -818,7 +834,12 @@ export class TransferService {
         expiresAt: paired.expiresAt,
         pcName: this.settings.deviceName,
         encryptionRequired: this.settings.encryptTransfers,
-        integrityRequired: this.settings.verifyIntegrity
+        integrityRequired: this.settings.verifyIntegrity,
+        encryptedTransferKey: {
+          iv: wrappedTransferKey.iv,
+          payload: wrappedTransferKey.payload.toString("base64url"),
+          plainLength: Buffer.byteLength(deviceTransferKey, "utf8")
+        }
       });
       this.emit({ type: "connection-updated" });
     });
@@ -905,7 +926,10 @@ export class TransferService {
     });
 
     app.get("/api/public-links/:id/files/:fileId/chunk", async (request, response) => {
-      const link = this.validatePrivateLink(request);
+      const offset = Number(request.query.offset ?? 0);
+      const length = Math.min(Number(request.query.length ?? 4 * 1024 * 1024), 4 * 1024 * 1024);
+      const isInitialChunk = offset === 0;
+      const link = this.validatePrivateLink(request, !isInitialChunk);
       const file = this
         .getSharedFiles()
         .find(
@@ -917,8 +941,6 @@ export class TransferService {
         response.status(404).json({ error: "The private file is unavailable." });
         return;
       }
-      const offset = Number(request.query.offset ?? 0);
-      const length = Math.min(Number(request.query.length ?? 4 * 1024 * 1024), 4 * 1024 * 1024);
       if (
         !Number.isSafeInteger(offset) ||
         offset < 0 ||
@@ -929,11 +951,54 @@ export class TransferService {
         response.status(400).json({ error: "Invalid download range." });
         return;
       }
+      const grantKey = `${link.id}:${file.id}`;
+      const now = Date.now();
+      if (!isInitialChunk) {
+        const grant = this.privateLinkGrants.get(grantKey);
+        if (!grant || grant.expiresAt <= now || offset !== grant.nextOffset) {
+          this.privateLinkGrants.delete(grantKey);
+          response.status(401).json({ error: "This private link download has reached its limit." });
+          return;
+        }
+      }
       const handle = await open(file.path, "r");
       try {
         const buffer = Buffer.alloc(Math.min(length, file.size - offset));
         const result = await handle.read(buffer, 0, buffer.length, offset);
         const plaintext = buffer.subarray(0, result.bytesRead);
+        if (isInitialChunk) {
+          await this.store.upsertPrivateShareLink({
+            ...link,
+            downloads: Math.min(link.maxDownloads, link.downloads + 1)
+          });
+          const delivery = this.store
+            .getProducerPackages()
+            .find((item) => item.portalLinkId === link.id);
+          if (delivery) {
+            await this.store.upsertProducerPackage({
+              ...delivery,
+              downloadCount: (delivery.downloadCount ?? 0) + 1
+            });
+          }
+          if (plaintext.length < file.size) {
+            this.privateLinkGrants.set(grantKey, {
+              nextOffset: plaintext.length,
+              expiresAt: now + 15 * 60 * 1_000
+            });
+          } else {
+            this.privateLinkGrants.delete(grantKey);
+          }
+        } else {
+          const nextOffset = offset + plaintext.length;
+          if (nextOffset >= file.size) {
+            this.privateLinkGrants.delete(grantKey);
+          } else {
+            this.privateLinkGrants.set(grantKey, {
+              nextOffset,
+              expiresAt: now + 15 * 60 * 1_000
+            });
+          }
+        }
         const encrypted = encryptTransferChunk(
           this.privateLinkKey(link.id),
           file.id,
@@ -950,23 +1015,10 @@ export class TransferService {
     });
 
     app.post("/api/public-links/:id/files/:fileId/complete", async (request, response) => {
-      const link = this.validatePrivateLink(request);
+      const link = this.validatePrivateLink(request, true);
       if (!link || !link.sharedFileIds.includes(request.params.fileId)) {
         response.status(401).json({ error: "This private link is invalid or has expired." });
         return;
-      }
-      await this.store.upsertPrivateShareLink({
-        ...link,
-        downloads: Math.min(link.maxDownloads, link.downloads + 1)
-      });
-      const delivery = this.store
-        .getProducerPackages()
-        .find((item) => item.portalLinkId === link.id);
-      if (delivery) {
-        await this.store.upsertProducerPackage({
-          ...delivery,
-          downloadCount: (delivery.downloadCount ?? 0) + 1
-        });
       }
       response.json({ complete: true });
     });
@@ -1024,11 +1076,30 @@ export class TransferService {
         response.status(401).json({ error: "This file request is unavailable or complete." });
         return;
       }
+      const encryptedMode = request.headers["x-pocketdock-encrypted"] === "chunked-aes-256-gcm";
+      if (this.settings.encryptTransfers && !encryptedMode) {
+        response.status(426).json({ error: "Encrypted file request upload is required." });
+        return;
+      }
       const fileName = sanitizeFileName(
         decodeURIComponent(String(request.headers["x-pocketdock-file-name"] ?? "Uploaded file"))
       );
+      const declaredPlainHeader = request.headers["x-pocketdock-plain-size"];
+      const declaredPlainSize =
+        declaredPlainHeader === undefined ? undefined : Number(declaredPlainHeader);
+      if (
+        declaredPlainSize !== undefined &&
+        (!Number.isSafeInteger(declaredPlainSize) || declaredPlainSize <= 0)
+      ) {
+        response.status(400).json({ error: "The declared file size is invalid." });
+        return;
+      }
+      if (declaredPlainSize !== undefined && declaredPlainSize > fileRequest.maxFileSize) {
+        response.status(413).json({ error: "This file exceeds the request size limit." });
+        return;
+      }
       const declaredSize = Number(request.headers["content-length"] ?? 0);
-      if (declaredSize > fileRequest.maxFileSize) {
+      if (!encryptedMode && declaredSize > fileRequest.maxFileSize) {
         response.status(413).json({ error: "This file exceeds the request size limit." });
         return;
       }
@@ -1042,20 +1113,70 @@ export class TransferService {
         const handle = await open(temporaryPath, "wx");
         const hasher = crypto.createHash("sha256");
         let size = 0;
+        let errorStatus = 413;
         try {
-          for await (const raw of request) {
-            const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-            size += chunk.length;
-            if (size > fileRequest.maxFileSize) {
-              throw new Error("This file exceeds the request size limit.");
+          if (encryptedMode) {
+            const key = this.fileRequestKey(fileRequest.id);
+            const aadId = `file-request:${fileRequest.id}`;
+            let pending = Buffer.alloc(0);
+            for await (const raw of request) {
+              const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+              pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+              while (pending.length >= 16) {
+                const plainLength = pending.readUInt32BE(0);
+                if (plainLength <= 0 || plainLength > 8 * 1024 * 1024) {
+                  errorStatus = 400;
+                  throw new Error("Invalid encrypted file request chunk.");
+                }
+                if (size + plainLength > fileRequest.maxFileSize) {
+                  errorStatus = 413;
+                  throw new Error("This file exceeds the request size limit.");
+                }
+                const frameLength = 16 + plainLength + 16;
+                if (pending.length < frameLength) break;
+                const iv = pending.subarray(4, 16).toString("base64url");
+                const payload = pending.subarray(16, frameLength);
+                let plaintext: Buffer;
+                try {
+                  plaintext = decryptTransferChunk(key, aadId, size, plainLength, iv, payload);
+                } catch {
+                  errorStatus = 400;
+                  throw new Error("Could not decrypt the file request upload.");
+                }
+                hasher.update(plaintext);
+                await handle.write(plaintext);
+                size += plaintext.length;
+                pending = pending.subarray(frameLength);
+              }
+              if (pending.length > 8 * 1024 * 1024 + 64) {
+                errorStatus = 400;
+                throw new Error("Encrypted file request frame is too large.");
+              }
             }
-            hasher.update(chunk);
-            await handle.write(chunk);
+            if (pending.length > 0) {
+              errorStatus = 400;
+              throw new Error("Encrypted file request stream ended mid-chunk.");
+            }
+            if (declaredPlainSize !== undefined && size !== declaredPlainSize) {
+              errorStatus = 400;
+              throw new Error("Encrypted file request upload was truncated.");
+            }
+          } else {
+            for await (const raw of request) {
+              const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+              size += chunk.length;
+              if (size > fileRequest.maxFileSize) {
+                errorStatus = 413;
+                throw new Error("This file exceeds the request size limit.");
+              }
+              hasher.update(chunk);
+              await handle.write(chunk);
+            }
           }
         } catch (error) {
           await handle.close();
           await rm(temporaryPath, { force: true });
-          response.status(413).json({ error: formatError(error) });
+          response.status(errorStatus).json({ error: formatError(error) });
           return;
         }
         await handle.close();
@@ -1074,7 +1195,7 @@ export class TransferService {
           );
           await ensureDirectory(directory);
           savedPath = await uniqueFilePath(path.join(directory, fileName));
-          await rename(temporaryPath, savedPath);
+          await moveFileAcrossVolumes(temporaryPath, savedPath);
           pendingPath = undefined;
           status = "approved";
         }
@@ -1083,7 +1204,11 @@ export class TransferService {
           requestId: fileRequest.id,
           fileName,
           size,
-          mimeType: String(request.headers["content-type"] ?? mimeTypeFor(fileName)).slice(0, 512),
+          mimeType: String(
+            request.headers["x-pocketdock-file-mime"] ??
+              request.headers["content-type"] ??
+              mimeTypeFor(fileName)
+          ).slice(0, 512),
           sha256: hasher.digest("hex"),
           receivedAt: new Date().toISOString(),
           status,
@@ -1241,7 +1366,7 @@ export class TransferService {
           MAX_PHONE_MUSIC_INVENTORY_ENCRYPTED_BYTES
         );
         const plaintext = decryptTransferChunk(
-          this.store.getTransferSecret(),
+          this.transferKeyForDevice(session.deviceId),
           `music-inventory:${session.deviceId}`,
           0,
           plainLength,
@@ -1471,8 +1596,9 @@ export class TransferService {
       try {
         const buffer = Buffer.alloc(Math.min(length, track.size - offset));
         const result = await handle.read(buffer, 0, buffer.length, offset);
+        const session = response.locals.session as SessionInfo;
         const encrypted = encryptTransferChunk(
-          this.store.getTransferSecret(),
+          this.transferKeyForDevice(session.deviceId),
           `studio:${packageItem!.id}:${track.sha256}`,
           offset,
           buffer.subarray(0, result.bytesRead)
@@ -1506,8 +1632,9 @@ export class TransferService {
         try {
           const buffer = Buffer.alloc(Math.min(length, info.size - offset));
           const result = await handle.read(buffer, 0, buffer.length, offset);
+          const session = response.locals.session as SessionInfo;
           const encrypted = encryptTransferChunk(
-            this.store.getTransferSecret(),
+            this.transferKeyForDevice(session.deviceId),
             `drive:${relativePath}`,
             offset,
             buffer.subarray(0, result.bytesRead)
@@ -1617,9 +1744,10 @@ export class TransferService {
         try {
           const buffer = Buffer.alloc(Math.min(length, info.size - offset));
           const result = await handle.read(buffer, 0, buffer.length, offset);
+          const session = response.locals.session as SessionInfo;
           const identifier = `sync:${request.params.id}:${relativePath}`;
           const encrypted = encryptTransferChunk(
-            this.store.getTransferSecret(),
+            this.transferKeyForDevice(session.deviceId),
             identifier,
             offset,
             buffer.subarray(0, result.bytesRead)
@@ -1837,10 +1965,11 @@ export class TransferService {
       this.writingUploads.add(upload.id);
       const started = Date.now();
       try {
+        const session = response.locals.session as SessionInfo;
         const payload = await readRequestBody(request, maximumBody);
         const plaintext = upload.encrypted
           ? decryptTransferChunk(
-              this.store.getTransferSecret(),
+              this.transferKeyForDevice(session.deviceId),
               upload.id,
               upload.received,
               plainLength,
@@ -1850,8 +1979,12 @@ export class TransferService {
           : payload;
         await appendFile(upload.tempPath, plaintext);
         upload.received = await getFileSize(upload.tempPath);
-        const elapsedSeconds = Math.max(0.001, (Date.now() - new Date(upload.createdAt).getTime()) / 1000);
-        upload.speedBytesPerSecond = upload.received / elapsedSeconds;
+        let estimator = this.uploadSpeedEstimators.get(upload.id);
+        if (!estimator) {
+          estimator = new RollingSpeedEstimator(5_000);
+          this.uploadSpeedEstimators.set(upload.id, estimator);
+        }
+        upload.speedBytesPerSecond = estimator.record(plaintext.length, started, Date.now());
         await this.saveUpload(upload);
         this.emit({ type: "upload-progress", payload: this.toActiveTransfer(upload) });
 
@@ -2016,8 +2149,9 @@ export class TransferService {
         const buffer = Buffer.alloc(Math.min(length, file.size - offset));
         const result = await handle.read(buffer, 0, buffer.length, offset);
         const plaintext = buffer.subarray(0, result.bytesRead);
+        const session = response.locals.session as SessionInfo;
         const encrypted = encryptTransferChunk(
-          this.store.getTransferSecret(),
+          this.transferKeyForDevice(session.deviceId),
           file.id,
           offset,
           plaintext
@@ -2081,7 +2215,7 @@ export class TransferService {
       const session = response.locals.session as SessionInfo;
       const plaintext = Buffer.from(JSON.stringify(this.store.getClipboardEntries()), "utf8");
       const encrypted = encryptTransferChunk(
-        this.store.getTransferSecret(),
+        this.transferKeyForDevice(session.deviceId),
         `clipboard:${session.deviceId}`,
         0,
         plaintext
@@ -2102,7 +2236,7 @@ export class TransferService {
         const body = await readRequestBody(request, 300_016);
         const plainLength = Number(request.headers["x-pocketdock-plain-length"] ?? 0);
         const plaintext = decryptTransferChunk(
-          this.store.getTransferSecret(),
+          this.transferKeyForDevice(session.deviceId),
           `clipboard:${session.deviceId}`,
           0,
           plainLength,
@@ -2214,7 +2348,10 @@ export class TransferService {
     return Boolean((permissions ?? defaultDevicePermissions())[permission]);
   }
 
-  private validatePrivateLink(request: Request): PrivateShareLink | null {
+  private validatePrivateLink(
+    request: Request,
+    allowExhausted = false
+  ): PrivateShareLink | null {
     const link = this.store
       .getPrivateShareLinks()
       .find((entry) => entry.id === request.params.id);
@@ -2223,7 +2360,7 @@ export class TransferService {
       !link ||
       link.revoked ||
       new Date(link.expiresAt).getTime() <= Date.now() ||
-      link.downloads >= link.maxDownloads ||
+      (!allowExhausted && link.downloads >= link.maxDownloads) ||
       !token ||
       !secureHexEqual(link.tokenHash, hashSecret(token))
     ) {
@@ -2274,6 +2411,14 @@ export class TransferService {
     }
   }
 
+  private transferKeyForDevice(deviceId: string): string {
+    const key = this.store.getDeviceTransferKey(deviceId);
+    if (!key) {
+      throw new Error("This device's encryption key is no longer valid. Pair this device again.");
+    }
+    return key;
+  }
+
   private privateLinkToken(id: string): string {
     return crypto
       .createHmac("sha256", Buffer.from(this.store.getTransferSecret(), "base64url"))
@@ -2297,10 +2442,22 @@ export class TransferService {
       .digest("base64url");
   }
 
+  private fileRequestKey(id: string): string {
+    return crypto
+      .createHmac("sha256", Buffer.from(this.store.getTransferSecret(), "base64url"))
+      .update(`file-request-key:${id}`)
+      .digest()
+      .subarray(0, 32)
+      .toString("base64url");
+  }
+
   private fileRequestUrl(id: string): string | undefined {
     const baseUrl = this.localBaseUrl();
     if (!baseUrl) return undefined;
-    const fragment = new URLSearchParams({ token: this.fileRequestToken(id) });
+    const fragment = new URLSearchParams({
+      token: this.fileRequestToken(id),
+      key: this.fileRequestKey(id)
+    });
     return `${baseUrl}request.html?id=${encodeURIComponent(id)}#${fragment.toString()}`;
   }
 
@@ -2378,25 +2535,20 @@ export class TransferService {
         const backupPath = `${finalPath}.pocketdock-backup-${upload.id}`;
         await rename(finalPath, backupPath);
         try {
-          await rename(upload.tempPath, finalPath);
+          await moveFileAcrossVolumes(upload.tempPath, finalPath);
           await rm(backupPath, { force: true });
         } catch (error) {
           if (await fileExists(backupPath)) await rename(backupPath, finalPath);
           throw error;
         }
       } else {
-        try {
-          await rename(upload.tempPath, finalPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-          await copyFile(upload.tempPath, finalPath);
-          await rm(upload.tempPath, { force: true });
-        }
+        await moveFileAcrossVolumes(upload.tempPath, finalPath);
       }
 
       upload.finalPath = finalPath;
       await rm(upload.metaPath, { force: true });
       this.uploads.delete(upload.id);
+      this.uploadSpeedEstimators.delete(upload.id);
       const record: TransferRecord = {
         ...this.toRecord(upload, "completed"),
         sha256,
@@ -2463,9 +2615,11 @@ export class TransferService {
       createdAt: upload.createdAt,
       paused: upload.paused,
       encrypted: upload.encrypted,
-      speedBytesPerSecond: upload.speedBytesPerSecond,
+      speedBytesPerSecond: upload.paused ? 0 : upload.speedBytesPerSecond,
       etaSeconds:
-        upload.speedBytesPerSecond > 0 ? Math.ceil(remaining / upload.speedBytesPerSecond) : null
+        !upload.paused && upload.speedBytesPerSecond > 0
+          ? Math.ceil(remaining / upload.speedBytesPerSecond)
+          : null
     };
   }
 

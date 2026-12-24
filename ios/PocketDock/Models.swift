@@ -178,11 +178,18 @@ private struct LegacyConnection: Codable, Sendable {
     let deviceId: UUID
 }
 
+struct EncryptedTransferKeyPayload: Codable, Sendable {
+    let iv: String
+    let payload: String
+    let plainLength: Int
+}
+
 struct PairResponse: Codable, Sendable {
     let token: String
     let refreshToken: String?
     let deviceId: UUID?
     let pcName: String
+    let encryptedTransferKey: EncryptedTransferKeyPayload?
 }
 
 struct PairingServerStatus: Codable, Sendable {

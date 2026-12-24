@@ -566,6 +566,8 @@ export interface TransferEvent {
     | "music-updated"
     | "connection-updated";
   payload?: unknown;
+  patch?: Partial<AppSnapshot>;
+  upsertHistoryRecord?: TransferRecord;
 }
 
 export interface PocketDockApi {

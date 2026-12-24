@@ -23,7 +23,13 @@ actor PocketDockClient {
         configuration.timeoutIntervalForResource = 24 * 60 * 60
         session = URLSession(configuration: configuration)
         relay = connection.relayURL.map {
-            RelayTransport(url: $0, keyData: connection.transferKey)
+            RelayTransport(
+                url: $0,
+                keyData: connection.transferKey,
+                deviceId: connection.token != nil || connection.refreshToken != nil
+                    ? connection.deviceId.uuidString.lowercased()
+                    : nil
+            )
         }
     }
 
@@ -51,6 +57,25 @@ actor PocketDockClient {
             body: body,
             authenticated: false
         )
+        if let wrapped = response.encryptedTransferKey,
+           let ciphertext = Data(base64URLEncoded: wrapped.payload) {
+            let resolvedDeviceId = (response.deviceId ?? connection.deviceId).uuidString.lowercased()
+            let unwrapped = try CryptoBox.open(
+                ciphertext,
+                keyData: connection.transferKey,
+                identifier: "device-key:\(resolvedDeviceId)",
+                offset: 0,
+                plainLength: wrapped.plainLength,
+                iv: wrapped.iv
+            )
+            guard let keyText = String(data: unwrapped, encoding: .utf8),
+                  let deviceKey = Data(base64URLEncoded: keyText),
+                  deviceKey.count == 32
+            else {
+                throw PocketDockError.encryptionFailure
+            }
+            connection.transferKey = deviceKey
+        }
         connection.token = response.token
         connection.refreshToken = response.refreshToken
         connection.pcName = response.pcName

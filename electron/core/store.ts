@@ -148,6 +148,9 @@ export class StateStore {
       CREATE TABLE IF NOT EXISTS transfers (
         id TEXT PRIMARY KEY,
         created_at TEXT NOT NULL,
+        sha256 TEXT,
+        size INTEGER,
+        status TEXT,
         data TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS transfers_created_at
@@ -161,6 +164,11 @@ export class StateStore {
         id TEXT PRIMARY KEY,
         last_seen_at TEXT NOT NULL,
         data TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS device_keys (
+        device_id TEXT PRIMARY KEY,
+        transfer_key TEXT NOT NULL,
+        created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS automation_rules (
         id TEXT PRIMARY KEY,
@@ -244,6 +252,42 @@ export class StateStore {
     if (!this.getKv<string>("transferSecret")) {
       this.setKv("transferSecret", crypto.randomBytes(32).toString("base64url"));
     }
+    if (!this.getKv<string>("pairingSecret")) {
+      this.setKv("pairingSecret", crypto.randomBytes(32).toString("base64url"));
+    }
+
+    const database = this.requireDatabase();
+    const transferColumns = new Set(
+      (database.prepare("PRAGMA table_info(transfers)").all() as Array<{ name: string }>).map(
+        (column) => column.name
+      )
+    );
+    let backfilled = false;
+    if (!transferColumns.has("sha256")) {
+      database.exec("ALTER TABLE transfers ADD COLUMN sha256 TEXT");
+      backfilled = true;
+    }
+    if (!transferColumns.has("size")) {
+      database.exec("ALTER TABLE transfers ADD COLUMN size INTEGER");
+      backfilled = true;
+    }
+    if (!transferColumns.has("status")) {
+      database.exec("ALTER TABLE transfers ADD COLUMN status TEXT");
+      backfilled = true;
+    }
+    if (backfilled) {
+      database.exec(`
+        UPDATE transfers
+        SET sha256 = json_extract(data, '$.sha256'),
+            size = json_extract(data, '$.size'),
+            status = json_extract(data, '$.status')
+      `);
+    }
+    database.exec(`
+      CREATE INDEX IF NOT EXISTS transfers_hash_size
+        ON transfers(sha256, size)
+        WHERE status = 'completed'
+    `);
   }
 
   getSettings(): AppSettings {
@@ -325,22 +369,88 @@ export class StateStore {
     return created;
   }
 
-  getHistory(): TransferRecord[] {
-    return this.allJson<TransferRecord>(
-      "SELECT data FROM transfers ORDER BY created_at DESC LIMIT 5000"
-    );
+  getPairingSecret(): string {
+    const existing = this.getKv<string>("pairingSecret");
+    if (existing) return existing;
+    const created = crypto.randomBytes(32).toString("base64url");
+    this.setKv("pairingSecret", created);
+    return created;
+  }
+
+  rotatePairingSecret(): string {
+    const created = crypto.randomBytes(32).toString("base64url");
+    this.setKv("pairingSecret", created);
+    return created;
+  }
+
+  createDeviceTransferKey(deviceId: string): string {
+    const normalized = deviceId.toLowerCase();
+    const key = crypto.randomBytes(32).toString("base64url");
+    this.requireDatabase()
+      .prepare(`
+        INSERT INTO device_keys(device_id, transfer_key, created_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(device_id) DO UPDATE SET
+          transfer_key = excluded.transfer_key,
+          created_at = excluded.created_at
+      `)
+      .run(normalized, key, new Date().toISOString());
+    return key;
+  }
+
+  getDeviceTransferKey(deviceId: string): string | null {
+    const row = this.requireDatabase()
+      .prepare("SELECT transfer_key FROM device_keys WHERE device_id = ?")
+      .get(deviceId.toLowerCase()) as { transfer_key: string } | undefined;
+    return row?.transfer_key ?? null;
+  }
+
+  deleteDeviceTransferKey(deviceId: string): void {
+    this.requireDatabase()
+      .prepare("DELETE FROM device_keys WHERE device_id = ?")
+      .run(deviceId.toLowerCase());
+  }
+
+  getHistory(limit = 5_000): TransferRecord[] {
+    const bounded = Math.max(1, Math.min(5_000, Math.floor(limit)));
+    const rows = this.requireDatabase()
+      .prepare("SELECT data FROM transfers ORDER BY created_at DESC LIMIT ?")
+      .all(bounded) as Array<{ data: string }>;
+    return rows.map((row) => JSON.parse(row.data) as TransferRecord);
+  }
+
+  getTransferById(id: string): TransferRecord | null {
+    const row = this.requireDatabase()
+      .prepare("SELECT data FROM transfers WHERE id = ?")
+      .get(id) as { data: string } | undefined;
+    if (!row) return null;
+    try {
+      return JSON.parse(row.data) as TransferRecord;
+    } catch {
+      return null;
+    }
   }
 
   async upsertTransfer(record: TransferRecord): Promise<void> {
     this.requireDatabase()
       .prepare(`
-        INSERT INTO transfers(id, created_at, data)
-        VALUES (?, ?, ?)
+        INSERT INTO transfers(id, created_at, sha256, size, status, data)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           created_at = excluded.created_at,
+          sha256 = excluded.sha256,
+          size = excluded.size,
+          status = excluded.status,
           data = excluded.data
       `)
-      .run(record.id, record.createdAt, JSON.stringify(record));
+      .run(
+        record.id,
+        record.createdAt,
+        record.sha256 ?? null,
+        record.size,
+        record.status,
+        JSON.stringify(record)
+      );
     this.requireDatabase().exec(`
       DELETE FROM transfers
       WHERE id NOT IN (
@@ -353,7 +463,7 @@ export class StateStore {
     id: string,
     patch: TransferMetadataPatch
   ): Promise<TransferRecord> {
-    const existing = this.getHistory().find((record) => record.id === id);
+    const existing = this.getTransferById(id);
     if (!existing) throw new Error("Transfer not found.");
     const tags = (patch.tags ?? existing.tags ?? [])
       .map((tag) => String(tag).trim().replace(/\s+/g, " ").slice(0, 32))
@@ -385,10 +495,11 @@ export class StateStore {
   async addTagToTransfers(ids: string[], tag: string): Promise<TransferRecord[]> {
     const normalized = String(tag).trim().replace(/\s+/g, " ").slice(0, 32);
     if (!normalized) throw new Error("Enter a tag first.");
-    const selected = new Set(ids.slice(0, 5_000));
+    const selected = [...new Set(ids.slice(0, 5_000))];
     const updated: TransferRecord[] = [];
-    for (const record of this.getHistory()) {
-      if (!selected.has(record.id)) continue;
+    for (const id of selected) {
+      const record = this.getTransferById(id);
+      if (!record) continue;
       updated.push(
         await this.updateTransferMetadata(record.id, {
           tags: [...(record.tags ?? []), normalized]
@@ -399,16 +510,19 @@ export class StateStore {
   }
 
   findTransferByHash(sha256: string, size: number): TransferRecord | null {
-    const records = this.getHistory();
-    return (
-      records.find(
-        (record) =>
-          record.status === "completed" &&
-          record.sha256 === sha256 &&
-          record.size === size &&
-          record.savedPath
-      ) ?? null
-    );
+    const rows = this.requireDatabase()
+      .prepare(`
+        SELECT data FROM transfers
+        WHERE status = 'completed' AND sha256 = ? AND size = ?
+        ORDER BY created_at DESC
+        LIMIT 10
+      `)
+      .all(sha256, size) as Array<{ data: string }>;
+    for (const row of rows) {
+      const record = JSON.parse(row.data) as TransferRecord;
+      if (record.savedPath) return record;
+    }
+    return null;
   }
 
   async clearHistory(): Promise<void> {
@@ -483,14 +597,19 @@ export class StateStore {
       database
         .prepare("DELETE FROM phone_music_libraries WHERE device_id = ?")
         .run(id);
+      database
+        .prepare("DELETE FROM device_keys WHERE device_id = ?")
+        .run(id.toLowerCase());
       database.exec("COMMIT");
     } catch (error) {
       database.exec("ROLLBACK");
       throw error;
     }
+    this.rotatePairingSecret();
   }
 
   async deleteTrustedDevice(id: string): Promise<void> {
+    this.requireDatabase().prepare("DELETE FROM device_keys WHERE device_id = ?").run(id.toLowerCase());
     this.requireDatabase().prepare("DELETE FROM trusted_devices WHERE id = ?").run(id);
   }
 

@@ -26,6 +26,7 @@ interface RelayKeyExchange {
   type: "key-exchange";
   version: 2;
   publicKey: string;
+  deviceId?: string;
 }
 
 export class RemoteBridge {
@@ -47,7 +48,8 @@ export class RemoteBridge {
     private readonly relayIdentity: () => { roomId: string; secret: string },
     private readonly transferSecret: () => string,
     private readonly pairingPin: () => string,
-    private readonly onStatus: () => void
+    private readonly onStatus: () => void,
+    private readonly resolveDeviceSecret?: (deviceId?: string) => string | null
   ) {}
 
   configure(enabled: boolean, relayBaseUrl: string): void {
@@ -194,10 +196,17 @@ export class RemoteBridge {
     if (parsed.type === "key-exchange") {
       if (!this.ephemeral || parsed.version !== 2) return;
       try {
+        const saltSecret = this.resolveDeviceSecret
+          ? this.resolveDeviceSecret(parsed.deviceId)
+          : this.transferSecret();
+        if (!saltSecret) {
+          this.sessionSecret = null;
+          return;
+        }
         this.sessionSecret = deriveRemoteSessionSecret(
           this.ephemeral.privateKey,
           parsed.publicKey,
-          this.transferSecret()
+          saltSecret
         );
         this.status = { ...this.status, forwardSecrecyActive: true };
         this.onStatus();

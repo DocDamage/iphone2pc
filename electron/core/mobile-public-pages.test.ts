@@ -26,21 +26,30 @@ describe("PocketDock public mobile pages", () => {
     expect(request).not.toContain("history.replaceState");
   });
 
-  it("describes unpaired file requests without an encryption overclaim", async () => {
-    const request = await readFile("public/mobile/request.js", "utf8");
-    expect(request).toContain("Files travel directly to the requesting PC");
-    expect(request).not.toContain("Files are encrypted in transit");
+  it("encrypts file request uploads with AES-256-GCM and loads portable crypto", async () => {
+    const [requestHtml, requestJs] = await Promise.all([
+      readFile("public/mobile/request.html", "utf8"),
+      readFile("public/mobile/request.js", "utf8")
+    ]);
+    expect(requestHtml).toContain("/mobile-crypto.js");
+    expect(requestJs).toContain("X-PocketDock-Encrypted");
+    expect(requestJs).toContain("chunked-aes-256-gcm");
+    expect(requestJs).toContain("AES-256-GCM");
   });
 
   it("supports recoverable renderer interactions without browser dialogs", async () => {
-    const [app, mobile] = await Promise.all([
+    const [app, clipboardPage, mobile] = await Promise.all([
       readFile("src/App.tsx", "utf8"),
+      readFile("src/pages/ClipboardPage.tsx", "utf8"),
       readFile("public/mobile/mobile.js", "utf8")
     ]);
 
     expect(app).not.toContain("window.prompt(");
-    expect(app).toContain("await onSend(content);");
-    expect(app.indexOf("await onSend(content);")).toBeLessThan(app.indexOf('setContent("");'));
+    expect(clipboardPage).not.toContain("window.prompt(");
+    expect(clipboardPage).toContain("await onSend(content);");
+    expect(clipboardPage.indexOf("await onSend(content);")).toBeLessThan(
+      clipboardPage.indexOf('setContent("");')
+    );
     expect(mobile).toContain('["completed", "cancelled", "failed"]');
   });
 });

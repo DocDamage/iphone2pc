@@ -48,7 +48,7 @@ describe("TransferService integration", () => {
     const connection = service.getConnectionInfo();
     if (connection.url) {
       expect(connection.url).toContain(`code=${connection.pin}`);
-      expect(connection.url).toContain(`#key=${store.getTransferSecret()}`);
+      expect(connection.url).toContain(`#key=${store.getPairingSecret()}`);
     } else {
       expect(connection.addresses).toEqual([]);
     }
@@ -59,7 +59,22 @@ describe("TransferService integration", () => {
       body: JSON.stringify({ pin: connection.pin, deviceName: "Test iPhone" })
     });
     expect(pairResponse.status).toBe(200);
-    const paired = await pairResponse.json() as { token: string };
+    const paired = await pairResponse.json() as {
+      token: string;
+      deviceId: string;
+      encryptedTransferKey: { iv: string; payload: string; plainLength: number };
+    };
+    const deviceTransferKey = decryptTransferChunk(
+      store.getPairingSecret(),
+      `device-key:${paired.deviceId}`,
+      0,
+      paired.encryptedTransferKey.plainLength,
+      paired.encryptedTransferKey.iv,
+      Buffer.from(paired.encryptedTransferKey.payload, "base64url")
+    ).toString("utf8");
+    expect(deviceTransferKey).toBe(store.getDeviceTransferKey(paired.deviceId));
+    expect(deviceTransferKey).not.toBe(store.getPairingSecret());
+    expect(deviceTransferKey).not.toBe(store.getTransferSecret());
     const authorization = { Authorization: `Bearer ${paired.token}` };
 
     const bytes = Buffer.from("PocketDock handles chunk boundaries safely.");
@@ -81,7 +96,7 @@ describe("TransferService integration", () => {
 
     const firstChunk = bytes.subarray(0, 13);
     const firstEncrypted = encryptTransferChunk(
-      store.getTransferSecret(),
+      deviceTransferKey,
       started.id,
       0,
       firstChunk
@@ -119,7 +134,7 @@ describe("TransferService integration", () => {
 
     const finalPlaintext = bytes.subarray(firstChunk.length);
     const finalEncrypted = encryptTransferChunk(
-      store.getTransferSecret(),
+      deviceTransferKey,
       started.id,
       firstChunk.length,
       finalPlaintext
@@ -453,28 +468,57 @@ describe("TransferService integration", () => {
       headers: { "X-PocketDock-Link-Token": token }
     });
     expect(manifest.status).toBe(200);
-    const chunk = await fetch(
-      `${baseUrl}/api/public-links/${link.id}/files/${shared.id}/chunk?offset=0&length=1024`,
+
+    // Download in two chunks without calling /complete: chunk 0 counts server-side,
+    // chunk 1 completes via the continuation grant, and any further attempt is blocked.
+    const chunk0 = await fetch(
+      `${baseUrl}/api/public-links/${link.id}/files/${shared.id}/chunk?offset=0&length=5`,
       { headers: { "X-PocketDock-Link-Token": token } }
     );
-    const decrypted = decryptTransferChunk(
+    expect(chunk0.status).toBe(200);
+    const part0 = decryptTransferChunk(
       key,
       shared.id,
       0,
-      Number(chunk.headers.get("x-pocketdock-plain-length")),
-      chunk.headers.get("x-pocketdock-iv")!,
-      Buffer.from(await chunk.arrayBuffer())
+      Number(chunk0.headers.get("x-pocketdock-plain-length")),
+      chunk0.headers.get("x-pocketdock-iv")!,
+      Buffer.from(await chunk0.arrayBuffer())
     );
-    expect(decrypted).toEqual(plaintext);
-    await fetch(`${baseUrl}/api/public-links/${link.id}/files/${shared.id}/complete`, {
-      method: "POST",
-      headers: { "X-PocketDock-Link-Token": token }
-    });
+    const chunk1 = await fetch(
+      `${baseUrl}/api/public-links/${link.id}/files/${shared.id}/chunk?offset=5&length=10`,
+      { headers: { "X-PocketDock-Link-Token": token } }
+    );
+    expect(chunk1.status).toBe(200);
+    const part1 = decryptTransferChunk(
+      key,
+      shared.id,
+      5,
+      Number(chunk1.headers.get("x-pocketdock-plain-length")),
+      chunk1.headers.get("x-pocketdock-iv")!,
+      Buffer.from(await chunk1.arrayBuffer())
+    );
+    expect(Buffer.concat([part0, part1])).toEqual(plaintext);
+
+    // Even without calling /complete, the download limit is already enforced.
+    expect(
+      (await fetch(
+        `${baseUrl}/api/public-links/${link.id}/files/${shared.id}/chunk?offset=0&length=5`,
+        { headers: { "X-PocketDock-Link-Token": token } }
+      )).status
+    ).toBe(404);
     expect(
       (await fetch(`${baseUrl}/api/public-links/${link.id}`, {
         headers: { "X-PocketDock-Link-Token": token }
       })).status
     ).toBe(401);
+
+    // Calling /complete afterwards still succeeds cleanly for browser compatibility.
+    expect(
+      (await fetch(`${baseUrl}/api/public-links/${link.id}/files/${shared.id}/complete`, {
+        method: "POST",
+        headers: { "X-PocketDock-Link-Token": token }
+      })).status
+    ).toBe(200);
   });
 
   it("retires time-limited watch-folder shares", async () => {
@@ -642,8 +686,16 @@ describe("TransferService integration", () => {
       .createHmac("sha256", Buffer.from(store.getTransferSecret(), "base64url"))
       .update(`file-request-token:${fileRequest.id}`)
       .digest("base64url");
+    const requestKey = crypto
+      .createHmac("sha256", Buffer.from(store.getTransferSecret(), "base64url"))
+      .update(`file-request-key:${fileRequest.id}`)
+      .digest()
+      .subarray(0, 32)
+      .toString("base64url");
     const baseUrl = `http://127.0.0.1:${service.getConnectionInfo().port}`;
-    const uploaded = await fetch(`${baseUrl}/api/file-requests/${fileRequest.id}/files`, {
+
+    // Plaintext upload is rejected when encryption is enabled.
+    const plaintextAttempt = await fetch(`${baseUrl}/api/file-requests/${fileRequest.id}/files`, {
       method: "POST",
       headers: {
         "Content-Type": "text/plain",
@@ -651,6 +703,32 @@ describe("TransferService integration", () => {
         "X-PocketDock-File-Name": encodeURIComponent("../notes?.txt")
       },
       body: "turn the vocal up"
+    });
+    expect(plaintextAttempt.status).toBe(426);
+
+    const plaintext = Buffer.from("turn the vocal up", "utf8");
+    const encrypted = encryptTransferChunk(
+      requestKey,
+      `file-request:${fileRequest.id}`,
+      0,
+      plaintext
+    );
+    const frameHeader = Buffer.alloc(16);
+    frameHeader.writeUInt32BE(plaintext.length, 0);
+    Buffer.from(encrypted.iv, "base64url").copy(frameHeader, 4);
+    const framedBody = Buffer.concat([frameHeader, encrypted.payload]);
+
+    const uploaded = await fetch(`${baseUrl}/api/file-requests/${fileRequest.id}/files`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-PocketDock-Encrypted": "chunked-aes-256-gcm",
+        "X-PocketDock-Request-Token": token,
+        "X-PocketDock-File-Name": encodeURIComponent("../notes?.txt"),
+        "X-PocketDock-File-Mime": "text/plain",
+        "X-PocketDock-Plain-Size": plaintext.length.toString()
+      },
+      body: Uint8Array.from(framedBody).buffer
     });
     expect(uploaded.status).toBe(201);
     expect(await uploaded.json()).toMatchObject({ pendingApproval: true });
@@ -700,8 +778,26 @@ describe("TransferService integration", () => {
       .createHmac("sha256", Buffer.from(store.getTransferSecret(), "base64url"))
       .update(`file-request-token:${fileRequest.id}`)
       .digest("base64url");
+    const requestKey = crypto
+      .createHmac("sha256", Buffer.from(store.getTransferSecret(), "base64url"))
+      .update(`file-request-key:${fileRequest.id}`)
+      .digest()
+      .subarray(0, 32)
+      .toString("base64url");
     const baseUrl = `http://127.0.0.1:${service.getConnectionInfo().port}`;
     const uploadUrl = `${baseUrl}/api/file-requests/${fileRequest.id}/files`;
+
+    const plainPayload = Buffer.from("ab", "utf8");
+    const encryptedPayload = encryptTransferChunk(
+      requestKey,
+      `file-request:${fileRequest.id}`,
+      0,
+      plainPayload
+    );
+    const frameHeader = Buffer.alloc(16);
+    frameHeader.writeUInt32BE(plainPayload.length, 0);
+    Buffer.from(encryptedPayload.iv, "base64url").copy(frameHeader, 4);
+    const framedBody = Buffer.concat([frameHeader, encryptedPayload.payload]);
 
     type HeldResponse = { status: number; body: string };
     let heldRequest!: http.ClientRequest;
@@ -711,10 +807,13 @@ describe("TransferService integration", () => {
         {
           method: "POST",
           headers: {
-            "Content-Type": "text/plain",
-            "Content-Length": "2",
+            "Content-Type": "application/octet-stream",
+            "Content-Length": framedBody.length.toString(),
+            "X-PocketDock-Encrypted": "chunked-aes-256-gcm",
             "X-PocketDock-Request-Token": token,
-            "X-PocketDock-File-Name": encodeURIComponent("first.txt")
+            "X-PocketDock-File-Name": encodeURIComponent("first.txt"),
+            "X-PocketDock-File-Mime": "text/plain",
+            "X-PocketDock-Plain-Size": plainPayload.length.toString()
           }
         },
         (incoming) => {
@@ -727,7 +826,7 @@ describe("TransferService integration", () => {
         }
       );
       heldRequest.on("error", reject);
-      heldRequest.write("a");
+      heldRequest.write(framedBody.subarray(0, 10));
     });
     void heldResponse.catch(() => undefined);
     cleanup.push(async () => {
@@ -752,19 +851,132 @@ describe("TransferService integration", () => {
     const competingResponse = await fetch(uploadUrl, {
       method: "POST",
       headers: {
-        "Content-Type": "text/plain",
+        "Content-Type": "application/octet-stream",
+        "X-PocketDock-Encrypted": "chunked-aes-256-gcm",
         "X-PocketDock-Request-Token": token,
         "X-PocketDock-File-Name": encodeURIComponent("second.txt")
       },
-      body: "no"
+      body: Uint8Array.from(framedBody).buffer
     });
     expect(competingResponse.status).toBe(401);
 
-    heldRequest.end("b");
+    heldRequest.end(framedBody.subarray(10));
     expect((await heldResponse).status).toBe(201);
     expect(store.getFileRequests().find((request) => request.id === fileRequest.id)?.receivedCount)
       .toBe(1);
     expect(store.getFileRequestUploads()).toHaveLength(1);
+  });
+
+  it("issues distinct per-device encryption keys and revokes a device without breaking other devices or private links", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pocketdock-per-device-key-"));
+    const destination = path.join(root, "destination");
+    const mobile = path.join(root, "mobile");
+    const data = path.join(root, "data");
+    await mkdir(destination, { recursive: true });
+    await mkdir(mobile, { recursive: true });
+    await writeFile(path.join(mobile, "index.html"), "<!doctype html><title>Mobile</title>");
+    const sharedSource = path.join(root, "shared.txt");
+    await writeFile(sharedSource, "still-accessible-after-revoke");
+
+    const store = new StateStore(data);
+    await store.load();
+    await store.updateSettings({
+      destinationDirectory: destination,
+      port: await availablePort(),
+      deviceName: "Key Isolation PC",
+      clipboardSharing: true
+    });
+    const service = new TransferService(store, mobile, data);
+    await service.start();
+    cleanup.push(async () => rm(root, { recursive: true, force: true }));
+    cleanup.push(async () => store.close());
+    cleanup.push(async () => service.stop());
+
+    const baseUrl = `http://127.0.0.1:${service.getConnectionInfo().port}`;
+    const initialPairingSecret = store.getPairingSecret();
+
+    const pairDevice = async (name: string) => {
+      const response = await fetch(`${baseUrl}/api/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin: service.getConnectionInfo().pin, deviceName: name })
+      });
+      expect(response.status).toBe(200);
+      const body = await response.json() as {
+        token: string;
+        deviceId: string;
+        encryptedTransferKey: { iv: string; payload: string; plainLength: number };
+      };
+      const key = decryptTransferChunk(
+        store.getPairingSecret(),
+        `device-key:${body.deviceId}`,
+        0,
+        body.encryptedTransferKey.plainLength,
+        body.encryptedTransferKey.iv,
+        Buffer.from(body.encryptedTransferKey.payload, "base64url")
+      ).toString("utf8");
+      return { token: body.token, deviceId: body.deviceId, key };
+    };
+
+    const phoneA = await pairDevice("Phone A");
+    const phoneB = await pairDevice("Phone B");
+    expect(phoneA.key).not.toBe(phoneB.key);
+
+    // Create a private share link before revoking Phone A.
+    await service.registerSharedFiles([sharedSource]);
+    const shared = store.getSharedFiles()[0];
+    const link = await service.createPrivateShareLink("Keep Working", [shared.id], 2, 5);
+    const linkSecret = Buffer.from(store.getTransferSecret(), "base64url");
+    const linkToken = crypto
+      .createHmac("sha256", linkSecret)
+      .update(`private-link-token:${link.id}`)
+      .digest("base64url");
+
+    // Revoke Phone A.
+    await service.revokeTrustedDevice(phoneA.deviceId);
+    expect(store.getDeviceTransferKey(phoneA.deviceId)).toBeNull();
+    expect(store.getDeviceTransferKey(phoneB.deviceId)).toBe(phoneB.key);
+    expect(store.getPairingSecret()).not.toBe(initialPairingSecret);
+
+    // Phone A is rejected.
+    const phoneAResp = await fetch(`${baseUrl}/api/clipboard`, {
+      headers: { Authorization: `Bearer ${phoneA.token}` }
+    });
+    expect(phoneAResp.status).toBe(401);
+
+    // Phone B still decrypts clipboard traffic using its own key, and Phone A's key cannot decrypt it.
+    const phoneBResp = await fetch(`${baseUrl}/api/clipboard`, {
+      headers: { Authorization: `Bearer ${phoneB.token}` }
+    });
+    expect(phoneBResp.status).toBe(200);
+    const cipherBuf = Buffer.from(await phoneBResp.arrayBuffer());
+    const iv = phoneBResp.headers.get("x-pocketdock-iv") ?? "";
+    const plainLength = Number(phoneBResp.headers.get("x-pocketdock-plain-length") ?? 0);
+    const decryptedByB = decryptTransferChunk(
+      phoneB.key,
+      `clipboard:${phoneB.deviceId}`,
+      0,
+      plainLength,
+      iv,
+      cipherBuf
+    );
+    expect(() => JSON.parse(decryptedByB.toString("utf8"))).not.toThrow();
+    expect(() =>
+      decryptTransferChunk(
+        phoneA.key,
+        `clipboard:${phoneB.deviceId}`,
+        0,
+        plainLength,
+        iv,
+        cipherBuf
+      )
+    ).toThrow();
+
+    // Existing private link still works after revoking Phone A.
+    const linkResp = await fetch(`${baseUrl}/api/public-links/${link.id}`, {
+      headers: { "X-PocketDock-Link-Token": linkToken }
+    });
+    expect(linkResp.status).toBe(200);
   });
 });
 import crypto from "node:crypto";
