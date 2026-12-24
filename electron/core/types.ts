@@ -26,7 +26,6 @@ export interface DevicePermissions {
   remoteAccess: boolean;
   browseFiles: boolean;
   fileProvider: boolean;
-  fileRequests: boolean;
 }
 
 export interface AppSettings {
@@ -67,6 +66,8 @@ export interface AppSettings {
   backupRetentionDays: number;
   backupWeeklyVersions: number;
   backupMonthlyVersions: number;
+  /** Folder that holds new restore points. Empty means PocketDock's own data folder. */
+  backupDirectory: string;
   remoteBrowseEnabled: boolean;
   remoteBrowseRoot: string;
   remoteApprovalRequired: boolean;
@@ -443,6 +444,8 @@ export interface BackupSnapshot {
   fileCount: number;
   totalBytes: number;
   uniqueBytes: number;
+  /** Folder holding this restore point's objects. Missing means PocketDock's data folder. */
+  location?: string;
   entries: Array<{
     fileName: string;
     relativePath: string;
@@ -450,6 +453,8 @@ export interface BackupSnapshot {
     objectKey: string;
     sha256: string;
     size: number;
+    sourceModifiedAt?: number;
+    verifiedAt?: string;
   }>;
 }
 
@@ -643,6 +648,11 @@ export interface PocketDockApi {
   addFilesToVault(): Promise<AppSnapshot | null>;
   exportVaultItem(id: string): Promise<boolean>;
   removeVaultItem(id: string): Promise<AppSnapshot>;
+  /** Copies the encrypted vault to a folder. Resolves to its path, or null when canceled. */
+  backUpVault(): Promise<string | null>;
+  restoreVaultBackup(
+    passphrase?: string
+  ): Promise<{ snapshot: AppSnapshot; restored: number } | null>;
   getMediaPreview(transferId: string): Promise<MediaPreview | null>;
   createProducerPackage(details: {
     title: string;
@@ -682,6 +692,7 @@ export interface PocketDockApi {
   refreshRecoveryIssues(): Promise<AppSnapshot>;
   resolveRecoveryIssue(id: string): Promise<AppSnapshot>;
   createBackupSnapshot(): Promise<AppSnapshot>;
+  chooseBackupDirectory(): Promise<AppSnapshot | null>;
   restoreBackupSnapshot(id: string): Promise<AppSnapshot>;
   setBackgroundService(enabled: boolean): Promise<AppSnapshot>;
   rotateRemoteIdentity(): Promise<AppSnapshot>;

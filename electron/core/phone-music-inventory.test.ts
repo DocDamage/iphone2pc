@@ -11,6 +11,7 @@ import {
   TransferService
 } from "./transfer-service.js";
 import type { TransferEvent } from "./types.js";
+import { signedFetch as fetch } from "./test-support/signed-fetch.js";
 
 interface Harness {
   root: string;

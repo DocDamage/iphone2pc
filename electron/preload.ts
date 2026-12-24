@@ -156,6 +156,10 @@ const api: PocketDockApi = {
     ipcRenderer.invoke("pocketdock:refresh-recovery"),
   resolveRecoveryIssue: (id: string) =>
     ipcRenderer.invoke("pocketdock:resolve-recovery", id),
+  backUpVault: () => ipcRenderer.invoke("pocketdock:back-up-vault"),
+  restoreVaultBackup: (passphrase?: string) =>
+    ipcRenderer.invoke("pocketdock:restore-vault-backup", passphrase),
+  chooseBackupDirectory: () => ipcRenderer.invoke("pocketdock:choose-backup-directory"),
   createBackupSnapshot: () =>
     ipcRenderer.invoke("pocketdock:create-backup-snapshot"),
   restoreBackupSnapshot: (id: string) =>

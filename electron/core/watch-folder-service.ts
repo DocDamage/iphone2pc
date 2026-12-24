@@ -18,6 +18,15 @@ function fingerprintsMatch(
   return true;
 }
 
+async function fingerprintOf(filePath: string): Promise<string | null> {
+  try {
+    const info = await stat(filePath);
+    return `${info.size}:${info.mtimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
 async function scanFiles(folder: WatchFolder): Promise<string[]> {
   const extensions = new Set(
     folder.includeExtensions.map((value) => value.toLowerCase().replace(/^\./, ""))
@@ -44,12 +53,16 @@ async function scanFiles(folder: WatchFolder): Promise<string[]> {
 
 export class WatchFolderService {
   private interval: NodeJS.Timeout | null = null;
+  private queue: Promise<void> = Promise.resolve();
+  private active = 0;
   private readonly fingerprints = new Map<string, Map<string, string>>();
 
   constructor(
     private readonly store: StateStore,
     private readonly processFiles: ProcessFiles,
-    private readonly canProcess: () => boolean = () => true
+    private readonly canProcess: () => boolean = () => true,
+    /** A changed file must stay the same for this long before it is shared. */
+    private readonly settleMs = 5_000
   ) {}
 
   async create(directory: string): Promise<WatchFolder> {
@@ -112,7 +125,17 @@ export class WatchFolderService {
     this.fingerprints.delete(id);
   }
 
-  async scan(id?: string): Promise<void> {
+  /** Scans run one at a time so the same new file is never processed twice. */
+  scan(id?: string): Promise<void> {
+    this.active += 1;
+    const run = this.queue.then(() => this.scanOnce(id)).finally(() => {
+      this.active -= 1;
+    });
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async scanOnce(id?: string): Promise<void> {
     if (!this.canProcess()) return;
     const folders = id
       ? [this.requireFolder(id)]
@@ -127,18 +150,38 @@ export class WatchFolderService {
       const current = new Map<string, string>();
       const changed: string[] = [];
       for (const filePath of paths) {
-        const info = await stat(filePath);
-        const fingerprint = `${info.size}:${info.mtimeMs}`;
+        const fingerprint = await fingerprintOf(filePath);
+        if (!fingerprint) continue;
         current.set(filePath, fingerprint);
         if (previous.get(filePath) !== fingerprint) changed.push(filePath);
       }
-      if (changed.length) await this.processFiles(changed, folder);
+      const ready: string[] = [];
+      if (changed.length) {
+        if (this.settleMs > 0) await new Promise((resolve) => setTimeout(resolve, this.settleMs));
+        for (const filePath of changed) {
+          if (await fingerprintOf(filePath) === current.get(filePath)) {
+            ready.push(filePath);
+            continue;
+          }
+          // Still being written. Leave the old checkpoint so the next scan picks it up.
+          const earlier = previous.get(filePath);
+          if (earlier === undefined) current.delete(filePath);
+          else current.set(filePath, earlier);
+        }
+      }
+      if (ready.length) await this.processFiles(ready, folder);
+      // The folder may have been edited or removed while files were processed.
+      const latest = this.store.getWatchFolders().find((entry) => entry.id === folder.id);
+      if (!latest) {
+        this.fingerprints.delete(folder.id);
+        continue;
+      }
       if (!fingerprintsMatch(previous, current)) {
         await this.store.setWatchFolderFingerprints(folder.id, current);
       }
       this.fingerprints.set(folder.id, current);
       await this.store.upsertWatchFolder({
-        ...folder,
+        ...latest,
         lastScanAt: new Date().toISOString()
       });
     }
@@ -153,8 +196,12 @@ export class WatchFolderService {
 
   start(): void {
     if (this.interval) return;
-    void this.scan();
-    this.interval = setInterval(() => void this.scan(), 30_000);
+    // A failed scan keeps its checkpoints, so the next interval retries the same files.
+    const tick = () => {
+      if (this.active === 0) void this.scan().catch(() => undefined);
+    };
+    tick();
+    this.interval = setInterval(tick, 30_000);
     this.interval.unref();
   }
 

@@ -5,7 +5,8 @@ import {
   ensureDirectory,
   isPathInside,
   resolvePathInsideRealRoot,
-  sanitizeRelativeDirectory
+  sanitizeRelativeDirectory,
+  uniqueFilePath
 } from "./file-utils.js";
 import { sha256File } from "./crypto-utils.js";
 import { StateStore } from "./store.js";
@@ -103,7 +104,7 @@ export class SyncService {
 
   async manifest(id: string): Promise<SyncManifestEntry[]> {
     const profile = this.requireProfile(id, true);
-    if (profile.direction === "iphone-to-pc") return [];
+    // One-way profiles need the real listing too: an empty one looks like a mass deletion.
     const { root, files } = await walkFiles(profile.localDirectory, profile.includeExtensions);
     const previous = this.store.getSyncSnapshot(id);
     const entries: SyncManifestEntry[] = [];
@@ -166,6 +167,26 @@ export class SyncService {
       throw new Error("Unsafe sync destination.");
     }
     return (await resolvePathInsideRealRoot(profile.localDirectory, destination)).target;
+  }
+
+  /** Moves the PC copy of a file that is about to be replaced into the recoverable archive. */
+  async archiveReplaced(id: string, filePath: string): Promise<string> {
+    const profile = this.requireProfile(id, true);
+    const { root } = await resolvePathInsideRealRoot(
+      profile.localDirectory,
+      profile.localDirectory
+    );
+    const { target } = await resolvePathInsideRealRoot(root, filePath);
+    const destination = path.join(
+      root,
+      ".pocketdock-archive",
+      new Date().toISOString().replace(/[:.]/g, "-"),
+      path.relative(root, target)
+    );
+    await mkdir(path.dirname(destination), { recursive: true });
+    const available = await uniqueFilePath(destination);
+    await rename(target, available);
+    return available;
   }
 
   async archiveDeleted(id: string, relativePaths: string[]): Promise<void> {

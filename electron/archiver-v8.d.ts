@@ -5,7 +5,7 @@ declare module "archiver" {
     append(source: Buffer | string, options: { name: string }): this;
     file(source: string, options: { name: string }): this;
     finalize(): Promise<void>;
-    once(event: "error", listener: (error: Error) => void): this;
+    once(event: "error" | "warning", listener: (error: Error) => void): this;
     pipe<T extends NodeJS.WritableStream>(destination: T): T;
   }
 }

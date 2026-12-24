@@ -79,6 +79,26 @@ Bonjour advertises
 
 Clients use 4 MB plaintext chunks; the server caps requests at 8 MB.
 
+A hash mismatch returns `422 HASH_MISMATCH` and resets the upload to offset 0. `/complete` can be
+repeated: the server answers with the first result.
+
+### Request signatures
+
+Authenticated routes and `/api/reconnect` require these headers (`electron/core/request-signing.ts`,
+`ios/Shared/RequestSigner.swift`, `public/mobile/mobile.js`):
+
+| Header | Value |
+| --- | --- |
+| `X-PocketDock-Timestamp` | Unix time in milliseconds |
+| `X-PocketDock-Nonce` | 8–100 characters from `A-Za-z0-9_-`, used once |
+| `X-PocketDock-Content-SHA256` | Hex body hash, or `sealed` for AES-GCM bodies |
+| `X-PocketDock-Signature` | Hex HMAC-SHA256 |
+
+The signing key is `HMAC-SHA256(deviceKey, "PocketDock request signing v1")`. The signed text is the
+method, path with query, timestamp, nonce, and content hash, joined by line feeds. Failures return
+401 with `SIGNATURE_REQUIRED`, `SIGNATURE_INVALID`, or `CLOCK_SKEW` plus `serverTime`. All three
+implementations are tested against the same vector.
+
 ## Sync protocol
 
 - `/api/sync/profiles` exposes enabled profiles without PC filesystem paths.
@@ -88,7 +108,10 @@ Clients use 4 MB plaintext chunks; the server caps requests at 8 MB.
 - Sync uploads use the standard upload API with `syncProfileId` and `relativePath`.
 
 PC manifest hashes are cached by size/mtime in `sync_snapshots`. Native iOS keeps its previous
-hash snapshot to distinguish local changes, remote changes, deletions, and conflicts.
+hash snapshot to distinguish local changes, remote changes, deletions, and conflicts. The decisions
+are made in `ios/PocketDock/SyncPlanner.swift`, which touches no files and is unit tested.
+Every direction returns the full manifest. Sync uploads skip duplicate, conflict, and organization
+settings.
 
 ## Private-link protocol
 
@@ -116,11 +139,12 @@ bounded, rotated, resized without enlargement, and encoded as high-quality JPEG.
 
 ## Persistence and recovery
 
-`pocketdock.db` uses WAL and `synchronous=FULL`. The v5 schema covers history, active transfers,
+`pocketdock.db` uses WAL and `synchronous=FULL`. The v8 schema covers history, active transfers,
 shares, trusted devices, automation, clipboard, sync profiles/snapshots, watch folders, private
 links, vault items, producer packages, File Requests, restore manifests, and key/value settings.
 
-Before the 2.5 migration, PocketDock copies the database to `pocketdock.pre-v2.5.db`. Active
+Before upgrading an older schema, PocketDock copies the database to `pocketdock.pre-v2.5.db` unless
+that copy exists, then removes keys and clipboard text from the copy. Active
 uploads have `.part` data and JSON manifests; startup re-measures staged bytes. Vault containers
 and completed user files are not stored in SQLite.
 

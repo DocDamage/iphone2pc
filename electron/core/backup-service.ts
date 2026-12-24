@@ -17,23 +17,26 @@ import {
 import { StateStore } from "./store.js";
 import type { BackupSnapshot } from "./types.js";
 
+type SnapshotEntry = BackupSnapshot["entries"][number];
+
+const REVERIFY_AFTER_MS = 30 * 24 * 60 * 60 * 1_000;
+
 export class BackupService {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
-  private readonly objectsDirectory: string;
 
   constructor(
     private readonly store: StateStore,
-    baseDirectory: string,
+    private readonly baseDirectory: string,
     private readonly backupAllowed: () => boolean
-  ) {
-    this.objectsDirectory = path.join(baseDirectory, "backup-versions", "objects");
-  }
+  ) {}
 
   start(): void {
     if (this.timer) return;
-    void this.runScheduled();
-    this.timer = setInterval(() => void this.runScheduled(), 15 * 60 * 1_000);
+    // A backup drive can be unplugged; the next check tries again.
+    const check = () => void this.runScheduled().catch(() => undefined);
+    check();
+    this.timer = setInterval(check, 15 * 60 * 1_000);
     this.timer.unref();
   }
 
@@ -60,7 +63,10 @@ export class BackupService {
     if (this.running) throw new Error("A restore point is already being created.");
     this.running = true;
     try {
-      await ensureDirectory(this.objectsDirectory);
+      const location = this.store.getSettings().backupDirectory || undefined;
+      const objectsDirectory = this.objectsDirectory(location);
+      await ensureDirectory(objectsDirectory);
+      const known = this.reusableEntries(location);
       const destinationRoot = path.resolve(this.store.getSettings().destinationDirectory);
       const entries: BackupSnapshot["entries"] = [];
       let uniqueBytes = 0;
@@ -75,7 +81,14 @@ export class BackupService {
           const info = await stat(transfer.savedPath);
           if (!info.isFile()) continue;
           seenPaths.add(path.resolve(transfer.savedPath));
-          const captured = await this.captureObject(transfer.savedPath);
+          const earlier = known.get(path.resolve(transfer.savedPath));
+          const reusable =
+            earlier?.size === info.size &&
+            earlier.sourceModifiedAt === info.mtimeMs &&
+            (await this.objectIsIntact(objectsDirectory, earlier));
+          const captured = reusable
+            ? { objectKey: earlier.objectKey, size: earlier.size, created: false }
+            : await this.captureObject(objectsDirectory, transfer.savedPath);
           if (captured.created) uniqueBytes += captured.size;
           const insideDestination = isPathInside(destinationRoot, transfer.savedPath);
           entries.push({
@@ -86,7 +99,9 @@ export class BackupService {
             sourcePath: transfer.savedPath,
             objectKey: captured.objectKey,
             sha256: captured.objectKey,
-            size: captured.size
+            size: captured.size,
+            sourceModifiedAt: info.mtimeMs,
+            verifiedAt: reusable ? earlier.verifiedAt : new Date().toISOString()
           });
         } catch {
           // Recovery Center reports source files that disappeared during snapshotting.
@@ -99,6 +114,7 @@ export class BackupService {
         fileCount: entries.length,
         totalBytes: entries.reduce((total, entry) => total + entry.size, 0),
         uniqueBytes,
+        location,
         entries
       };
       await this.store.upsertBackupSnapshot(snapshot);
@@ -117,9 +133,15 @@ export class BackupService {
       "PocketDock Restores",
       snapshot.createdAt.replace(/[:.]/g, "-")
     );
+    const objectsDirectory = this.objectsDirectory(snapshot.location);
+    if (!(await stat(objectsDirectory).catch(() => null))?.isDirectory()) {
+      throw new Error(
+        `This restore point is stored in ${snapshot.location ?? this.baseDirectory}, which is not available. Reconnect that drive and try again.`
+      );
+    }
     await ensureDirectory(restoreRoot);
     for (const entry of snapshot.entries) {
-      const source = this.objectPath(entry.objectKey);
+      const source = objectPath(objectsDirectory, entry.objectKey);
       if (await sha256File(source) !== entry.sha256) {
         throw new Error(`Restore object failed integrity verification: ${entry.fileName}`);
       }
@@ -149,17 +171,23 @@ export class BackupService {
     for (const snapshot of snapshots) {
       if (!keep.has(snapshot.id)) await this.store.removeBackupSnapshot(snapshot.id);
     }
-    await this.collectUnusedObjects();
+    for (const location of new Set([
+      settings.backupDirectory || undefined,
+      ...snapshots.map((snapshot) => snapshot.location)
+    ])) {
+      await this.collectUnusedObjects(location);
+    }
   }
 
-  private async collectUnusedObjects(): Promise<void> {
+  private async collectUnusedObjects(location: string | undefined): Promise<void> {
+    const objectsDirectory = this.objectsDirectory(location);
     const referenced = new Set(
-      this.store.getBackupSnapshots().flatMap((snapshot) =>
-        snapshot.entries.map((entry) => entry.objectKey)
-      )
+      this.store.getBackupSnapshots()
+        .filter((snapshot) => snapshot.location === location)
+        .flatMap((snapshot) => snapshot.entries.map((entry) => entry.objectKey))
     );
-    for (const prefix of await readdir(this.objectsDirectory).catch(() => [])) {
-      const directory = path.join(this.objectsDirectory, prefix);
+    for (const prefix of await readdir(objectsDirectory).catch(() => [])) {
+      const directory = path.join(objectsDirectory, prefix);
       for (const objectKey of await readdir(directory).catch(() => [])) {
         if (/^[a-f0-9]{64}$/.test(objectKey) && !referenced.has(objectKey)) {
           await rm(path.join(directory, objectKey), { force: true });
@@ -168,11 +196,34 @@ export class BackupService {
     }
   }
 
+  private objectsDirectory(location: string | undefined): string {
+    // Several PCs can share one backup drive, and each deletes objects it no longer needs.
+    return location
+      ? path.join(location, "PocketDock Backups", this.store.getBackupStoreId(), "objects")
+      : path.join(this.baseDirectory, "backup-versions", "objects");
+  }
+
+  private reusableEntries(location: string | undefined): Map<string, SnapshotEntry> {
+    const latest = this.store.getBackupSnapshots().find((item) => item.location === location);
+    return new Map(
+      (latest?.entries ?? []).map((entry) => [path.resolve(entry.sourcePath), entry])
+    );
+  }
+
+  /** Skips rereading an unchanged file, but proves the stored bytes again every 30 days. */
+  private async objectIsIntact(objectsDirectory: string, entry: SnapshotEntry): Promise<boolean> {
+    const verifiedAt = Date.parse(entry.verifiedAt ?? "");
+    if (!(Date.now() - verifiedAt < REVERIFY_AFTER_MS)) return false;
+    const info = await stat(objectPath(objectsDirectory, entry.objectKey)).catch(() => null);
+    return Boolean(info?.isFile() && info.size === entry.size && info.nlink <= 1);
+  }
+
   private async captureObject(
+    objectsDirectory: string,
     sourcePath: string
   ): Promise<{ objectKey: string; size: number; created: boolean }> {
     const stagingPath = path.join(
-      this.objectsDirectory,
+      objectsDirectory,
       `.capture-${crypto.randomUUID()}.tmp`
     );
     try {
@@ -184,12 +235,12 @@ export class BackupService {
         sha256File(stagingPath),
         stat(stagingPath)
       ]);
-      const objectPath = this.objectPath(objectKey);
-      await ensureDirectory(path.dirname(objectPath));
+      const destination = objectPath(objectsDirectory, objectKey);
+      await ensureDirectory(path.dirname(destination));
 
       let existingInfo: Awaited<ReturnType<typeof stat>> | null = null;
       try {
-        existingInfo = await stat(objectPath);
+        existingInfo = await stat(destination);
       } catch {
         // The object is new.
       }
@@ -197,14 +248,14 @@ export class BackupService {
       if (
         existingInfo?.isFile() &&
         existingInfo.nlink <= 1 &&
-        await sha256File(objectPath).catch(() => "") === objectKey
+        await sha256File(destination).catch(() => "") === objectKey
       ) {
         return { objectKey, size: stagedInfo.size, created: false };
       }
 
       // A same-filesystem rename publishes only a complete object. Replacing
       // legacy hard-linked or corrupt objects also detaches them from live files.
-      await rename(stagingPath, objectPath);
+      await rename(stagingPath, destination);
       return {
         objectKey,
         size: stagedInfo.size,
@@ -214,11 +265,11 @@ export class BackupService {
       await rm(stagingPath, { force: true }).catch(() => undefined);
     }
   }
+}
 
-  private objectPath(key: string): string {
-    if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid restore object key.");
-    return path.join(this.objectsDirectory, key.slice(0, 2), key);
-  }
+function objectPath(objectsDirectory: string, key: string): string {
+  if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid restore object key.");
+  return path.join(objectsDirectory, key.slice(0, 2), key);
 }
 
 function keepBuckets(

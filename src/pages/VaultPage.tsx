@@ -140,7 +140,9 @@ export function VaultPage({
   onLock,
   onAdd,
   onExport,
-  onRemove
+  onRemove,
+  onBackUp,
+  onRestoreBackup
 }: {
   items: VaultItem[];
   initialized: boolean;
@@ -151,6 +153,8 @@ export function VaultPage({
   onAdd: () => Promise<void>;
   onExport: (id: string) => Promise<void>;
   onRemove: (id: string) => Promise<void>;
+  onBackUp: () => Promise<void>;
+  onRestoreBackup: (passphrase?: string) => Promise<void>;
 }) {
   const [passphrase, setPassphrase] = useState("");
   const [passphraseError, setPassphraseError] = useState<string | null>(null);
@@ -231,6 +235,23 @@ export function VaultPage({
                 ? <RefreshCw className="spin" size={17} />
                 : <LockKeyhole size={17} />} {vaultAction === "passphrase" ? "Working…" : initialized ? "Unlock" : "Initialize vault"}
             </button>
+            {!initialized && (
+              <button
+                className="secondary-button"
+                disabled={passphrase.length < 10 || Boolean(vaultAction)}
+                onClick={() => void runVaultAction("restore", async () => {
+                  setPassphraseError(null);
+                  try {
+                    await onRestoreBackup(passphrase);
+                    setPassphrase("");
+                  } catch (error) {
+                    setPassphraseError(messageFromError(error, "The vault backup could not be restored."));
+                  }
+                })}
+              >
+                <RotateCcw size={16} /> {vaultAction === "restore" ? "Restoring…" : "Restore a backup with this passphrase"}
+              </button>
+            )}
           </>
         ) : (
           <div className="vault-actions">
@@ -247,6 +268,20 @@ export function VaultPage({
               onClick={() => void runVaultAction("lock", onLock)}
             >
               Lock now
+            </button>
+            <button
+              className="secondary-button"
+              disabled={Boolean(vaultAction)}
+              onClick={() => void runVaultAction("backup", onBackUp)}
+            >
+              {vaultAction === "backup" ? "Backing up…" : "Back up vault"}
+            </button>
+            <button
+              className="secondary-button"
+              disabled={Boolean(vaultAction)}
+              onClick={() => void runVaultAction("restore", () => onRestoreBackup())}
+            >
+              {vaultAction === "restore" ? "Restoring…" : "Restore from backup"}
             </button>
           </div>
         )}

@@ -424,8 +424,7 @@ export function SettingsPage({
                     ["automaticBackup", "Automatic backup"],
                     ["remoteAccess", "Remote access"],
                     ["browseFiles", "Browse Drive"],
-                    ["fileProvider", "Files app integration"],
-                    ["fileRequests", "File requests"]
+                    ["fileProvider", "Files app integration"]
                   ] as const).map(([permission, label]) => (
                     <label key={permission}>
                       <Toggle

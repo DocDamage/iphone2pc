@@ -1,9 +1,49 @@
-# PocketDock 4.0.1 Release Notes
+# PocketDock Release Notes
+
+## Unreleased
+
+**Update the PC and iPhone apps together.** The PC now rejects requests that are not signed, so an
+older iPhone app stops working until it is updated. Browser users only need to reload the page.
+
+### Folder sync
+
+- Edits made only on the iPhone are no longer overwritten by the older PC version.
+- A first sync keeps both versions when files share a name but differ.
+- iPhone-to-PC sync no longer archives the iPhone's files on its second run.
+- Synced files always reach the sync folder under their exact name, and replaced PC versions are
+  archived.
+- Dot files on the PC are left alone instead of being archived after a sync.
+- New **Preview Changes** screen, shown automatically when many files look deleted.
+
+### Transfers
+
+- iPhone uploads retry automatically and continue after a dropped connection.
+- A failed integrity check restarts the upload instead of blocking it permanently.
+- Cancelling during a chunk no longer leaves a stuck transfer.
+- Received files keep their original modified date.
+- Explorer's **Send to iPhone** now works on folders, which are sent as ZIP files.
+- Nearby discovery works when PocketDock starts before Wi-Fi is connected.
+- Watch folders wait until a file has finished being written and share it only once.
+
+### Security
+
+- Requests are signed with the device key, so a token read off the network is not usable.
+- Device keys, secrets, and clipboard history are encrypted with Windows DPAPI.
+- Expired clipboard entries are deleted from disk, and pinned ones are never pushed out.
+
+### Backups
+
+- Restore points skip unchanged files and can be saved to another drive.
+- The vault can be backed up and restored.
+- Battery and metered-network settings now take effect.
+- The unused per-device **File requests** switch was removed.
+
+## PocketDock 4.0.1
 
 PocketDock 4.0.1 repairs the Windows USB experience and removes every false claim that driver
 recognition is equivalent to a working file-transfer connection.
 
-## Fixed in 4.0.1
+### Fixed in 4.0.1
 
 - Windows now opens directly to a searchable **Music Library** and automatically indexes every
   supported audio file under the current user's Music, Documents, configured incoming folder,

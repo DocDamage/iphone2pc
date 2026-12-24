@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { afterEach, describe, expect, it } from "vitest";
 import { StateStore } from "./store.js";
 import { TransferService } from "./transfer-service.js";
+import { signedFetch as fetch } from "./test-support/signed-fetch.js";
 import { decryptTransferChunk, encryptTransferChunk } from "./crypto-utils.js";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -162,6 +163,23 @@ describe("TransferService integration", () => {
       }
     );
     expect(mismatchResponse.status).toBe(422);
+    expect(await mismatchResponse.json()).toMatchObject({
+      code: "HASH_MISMATCH",
+      expectedOffset: 0
+    });
+
+    // The damaged copy is discarded, so the same upload can be sent again from the start.
+    const resent = encryptTransferChunk(deviceTransferKey, started.id, 0, bytes);
+    const resentResponse = await fetch(`${baseUrl}/api/uploads/${started.id}?offset=0`, {
+      method: "PUT",
+      headers: {
+        ...authorization,
+        "X-PocketDock-IV": resent.iv,
+        "X-PocketDock-Plain-Length": bytes.length.toString()
+      },
+      body: Uint8Array.from(resent.payload).buffer
+    });
+    expect(resentResponse.status).toBe(200);
 
     const completeResponse = await fetch(
       `${baseUrl}/api/uploads/${started.id}/complete`,

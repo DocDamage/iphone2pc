@@ -1019,6 +1019,19 @@ export default function App() {
                 setSnapshot(await api.removeVaultItem(id));
                 notify("Vault item permanently removed.", "info");
               }}
+              onBackUp={async () => {
+                const folder = await api.backUpVault();
+                notify(
+                  folder ? `Encrypted vault backup saved to ${folder}` : "Vault backup canceled.",
+                  folder ? "success" : "info"
+                );
+              }}
+              onRestoreBackup={async (passphrase) => {
+                const result = await api.restoreVaultBackup(passphrase);
+                if (!result) return;
+                setSnapshot(result.snapshot);
+                notify(`${result.restored} vault file${result.restored === 1 ? "" : "s"} restored.`);
+              }}
             />
           )}
           {page === "storage" && (
@@ -1047,6 +1060,17 @@ export default function App() {
               issues={snapshot.recoveryIssues}
               snapshots={snapshot.backupSnapshots}
               service={snapshot.backgroundService}
+              backupDirectory={snapshot.settings.backupDirectory}
+              onChooseBackupDirectory={async () => {
+                const next = await api.chooseBackupDirectory();
+                if (!next) return;
+                setSnapshot(next);
+                notify("New restore points will be saved there. Older ones stay where they are.");
+              }}
+              onUseDefaultBackupDirectory={async () => {
+                setSnapshot(await api.updateSettings({ backupDirectory: "" }));
+                notify("New restore points will be saved on this PC.", "info");
+              }}
               onScan={async () => {
                 setSnapshot(await api.refreshRecoveryIssues());
                 notify("Recovery scan complete.", "info");

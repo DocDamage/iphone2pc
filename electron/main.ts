@@ -16,6 +16,7 @@ import {
   Notification,
   powerMonitor,
   protocol,
+  safeStorage,
   shell,
   Tray,
   type IpcMainInvokeEvent,
@@ -43,6 +44,8 @@ import { WatchFolderService } from "./core/watch-folder-service.js";
 import { BackupService } from "./core/backup-service.js";
 import { isTrustedRendererUrl } from "./core/renderer-security.js";
 import { sha256File } from "./core/crypto-utils.js";
+import { removeUnusedFolderArchives, zipFolder } from "./core/folder-share.js";
+import type { SecretProtector } from "./core/secret-protector.js";
 import type {
   AppSettings,
   AppSnapshot,
@@ -488,11 +491,39 @@ async function handleShareArguments(argv: string[]): Promise<void> {
   const candidate = shareIndex >= 0 ? argv[shareIndex + 1] : undefined;
   if (!candidate) return;
   try {
-    const info = await import("node:fs/promises").then((module) => module.stat(candidate));
-    if (info.isFile()) await transferService.registerSharedFiles([candidate]);
-  } catch {
-    // Explorer can pass a stale path; the UI remains usable.
+    await transferService.registerSharedFiles(await shareablePaths([candidate]));
+  } catch (error) {
+    // Explorer gives no feedback of its own, so a silent failure would look like success.
+    new Notification({
+      title: "Could not share with your iPhone",
+      body: error instanceof Error ? error.message : "That item is no longer available.",
+      icon: iconPath()
+    }).show();
   }
+}
+
+function folderSharesDirectory(): string {
+  return path.join(app.getPath("userData"), "folder-shares");
+}
+
+/** Phones can only download files, so folders are offered as ZIP archives. */
+async function shareablePaths(paths: string[]): Promise<string[]> {
+  const result: string[] = [];
+  for (const candidate of paths) {
+    const info = await stat(candidate);
+    result.push(
+      info.isDirectory() ? await zipFolder(candidate, folderSharesDirectory()) : candidate
+    );
+  }
+  return result;
+}
+
+function createSecretProtector(): SecretProtector | null {
+  if (!safeStorage.isEncryptionAvailable()) return null;
+  return {
+    encrypt: (plaintext) => safeStorage.encryptString(plaintext).toString("base64"),
+    decrypt: (ciphertext) => safeStorage.decryptString(Buffer.from(ciphertext, "base64"))
+  };
 }
 
 function startNetworkWatcher(): void {
@@ -501,6 +532,7 @@ function startNetworkWatcher(): void {
     const current = transferService.getConnectionInfo().addresses.join("|");
     if (current !== previous) {
       previous = current;
+      transferService.refreshAdvertisement();
       void broadcast({ type: "connection-updated" });
     }
   }, 3_000);
@@ -722,7 +754,11 @@ function registerIpc(): void {
     "pocketdock:share-dropped-files",
     async (_event, paths: string[], expiresMinutes = 0) => {
     if (!paths.length) throw new Error("No readable files were dropped.");
-    await transferService.registerSharedFiles(paths, expiresMinutes, "manual");
+    await transferService.registerSharedFiles(
+      await shareablePaths(paths),
+      expiresMinutes,
+      "manual"
+    );
     return getSnapshot();
     }
   );
@@ -1229,6 +1265,15 @@ function registerIpc(): void {
     await backupService.create("manual");
     return getSnapshot();
   });
+  ipcMain.handle("pocketdock:choose-backup-directory", async () => {
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: "Choose where new restore points are saved",
+      properties: ["openDirectory", "createDirectory"]
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    await store.updateSettings({ backupDirectory: result.filePaths[0] });
+    return getSnapshot();
+  });
   ipcMain.handle("pocketdock:restore-backup-snapshot", async (_event, id: string) => {
     const restoredDirectory = await backupService.restore(id);
     const failure = await shell.openPath(restoredDirectory);
@@ -1385,6 +1430,23 @@ function registerIpc(): void {
     await vaultService.removeItem(id);
     return getSnapshot();
   });
+  ipcMain.handle("pocketdock:back-up-vault", async () => {
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: "Choose where to save the encrypted vault backup",
+      properties: ["openDirectory", "createDirectory"]
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    return vaultService.exportBackup(result.filePaths[0]);
+  });
+  ipcMain.handle("pocketdock:restore-vault-backup", async (_event, passphrase?: string) => {
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: "Choose a PocketDock Vault Backup folder",
+      properties: ["openDirectory"]
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const restored = await vaultService.importBackup(result.filePaths[0], passphrase);
+    return { snapshot: await getSnapshot(), restored };
+  });
   ipcMain.handle("pocketdock:get-media-preview", (_event, transferId: string) => {
     const transfer = store.getHistory().find((entry) => entry.id === transferId);
     return transfer ? mediaService.preview(transfer) : null;
@@ -1460,7 +1522,7 @@ app.on("second-instance", (_event, argv) => {
 
 initializationPromise = app.whenReady().then(async () => {
   const userDataDirectory = app.getPath("userData");
-  store = new StateStore(userDataDirectory);
+  store = new StateStore(userDataDirectory, createSecretProtector());
   await store.load();
   if (process.env.POCKETDOCK_CAPTURE_PATH) await store.setOnboardingComplete();
   applySystemSettings(store.getSettings());
@@ -1476,12 +1538,18 @@ initializationPromise = app.whenReady().then(async () => {
   backupService = new BackupService(
     store,
     userDataDirectory,
-    () => productivityService.backupAllowed()
+    () =>
+      productivityService.backupAllowed() &&
+      !(store.getSettings().pauseBackupOnBattery && powerMonitor.isOnBatteryPower())
   );
   syncService = new SyncService(store);
   vaultService = new VaultService(store, path.join(userDataDirectory, "vault"));
   mediaService = new MediaService();
   transferService.setEventHandler((event) => void broadcast(event));
+  await removeUnusedFolderArchives(
+    folderSharesDirectory(),
+    store.getSharedFiles().map((file) => file.path)
+  );
   await transferService.start();
   usbDeviceMonitor = new UsbDeviceMonitor(
     async () => {

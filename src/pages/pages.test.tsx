@@ -50,6 +50,7 @@ function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     backupRetentionDays: 30,
     backupWeeklyVersions: 4,
     backupMonthlyVersions: 6,
+    backupDirectory: "",
     remoteBrowseEnabled: false,
     remoteBrowseRoot: "F:\\PocketDock",
     remoteApprovalRequired: true,
@@ -78,8 +79,7 @@ function makeDevice(overrides: Partial<TrustedDevice> = {}): TrustedDevice {
       automaticBackup: true,
       remoteAccess: false,
       browseFiles: false,
-      fileProvider: false,
-      fileRequests: true
+      fileProvider: false
     },
     ...overrides
   };

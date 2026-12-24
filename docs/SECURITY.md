@@ -10,6 +10,31 @@ stores only the refresh-token SHA-256 hash. Devices can be revoked or restricted
 Native iOS connection metadata is kept in UserDefaults while transfer keys and tokens are stored
 in Keychain using `AfterFirstUnlockThisDeviceOnly`.
 
+## Request signing
+
+Local connections use HTTP, so a session or refresh token can be read by someone on the same
+network. A token alone is therefore not enough. Every authenticated request, and every reconnect,
+also carries an HMAC-SHA256 signature made with the device key. That key only leaves the PC
+encrypted during pairing. The signature covers the method, path, query, time, a one-use value, and
+the body hash, so requests cannot be forged, changed, or repeated.
+
+The PC accepts signatures within five minutes of its own clock and tells a device with a wrong
+clock how far off it is. Signatures are required while **Encrypt transfers** is on. Turning that
+setting off also allows unsigned requests.
+
+Signing does not hide request metadata. File names, sizes, folder paths, and lists such as shared
+files or Drive contents are visible to someone who can record traffic on the local network. File
+and clipboard contents are encrypted. Relay connections encrypt everything.
+
+## Secrets on the PC
+
+Device keys, the pairing and transfer secrets, the relay identity, and clipboard history are
+encrypted in SQLite with Electron `safeStorage`, which uses Windows DPAPI for the signed-in user.
+Upgrading encrypts existing values and removes them from the pre-upgrade database copy. If the
+database is opened by another Windows account or PC, those values cannot be read and devices must
+be paired again. Software already running as the same Windows user can still read them. File names,
+history, and settings are not encrypted.
+
 ## File and clipboard encryption
 
 File and clipboard bodies use AES-256-GCM. Each chunk has a new random 96-bit nonce. Additional
@@ -104,7 +129,9 @@ The relay is not an anonymity service and cannot hide network metadata.
 
 Sync manifests hash regular files only, ignore symlinks, cap file counts, and enforce roots. The
 native client preserves simultaneous iPhone edits as timestamped conflict copies. Archive deletion
-policy moves rather than permanently deletes. Inspect archives before cleanup.
+policy moves rather than permanently deletes. A PC file replaced by a synced version is moved to
+`.pocketdock-archive` first. The iPhone app asks for review before a sync that would archive at
+least half of a previously synced folder. Inspect archives before cleanup.
 
 ## Drive, requests, and restore points
 

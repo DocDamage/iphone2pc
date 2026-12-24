@@ -251,7 +251,11 @@ export class RemoteBridge {
         "authorization",
         "content-type",
         "x-pocketdock-iv",
-        "x-pocketdock-plain-length"
+        "x-pocketdock-plain-length",
+        "x-pocketdock-timestamp",
+        "x-pocketdock-nonce",
+        "x-pocketdock-content-sha256",
+        "x-pocketdock-signature"
       ]);
       for (const [name, value] of Object.entries(request.headers ?? {})) {
         if (allowedHeaders.has(name.toLowerCase())) headers.set(name, value);

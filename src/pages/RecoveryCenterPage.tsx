@@ -135,6 +135,9 @@ export function RecoveryCenterPage({
   issues,
   snapshots,
   service,
+  backupDirectory,
+  onChooseBackupDirectory,
+  onUseDefaultBackupDirectory,
   onScan,
   onResolve,
   onCreateSnapshot,
@@ -144,6 +147,9 @@ export function RecoveryCenterPage({
   issues: AppSnapshot["recoveryIssues"];
   snapshots: AppSnapshot["backupSnapshots"];
   service: AppSnapshot["backgroundService"];
+  backupDirectory: string;
+  onChooseBackupDirectory: () => Promise<void>;
+  onUseDefaultBackupDirectory: () => Promise<void>;
   onScan: () => Promise<void>;
   onResolve: (id: string) => Promise<void>;
   onCreateSnapshot: () => Promise<void>;
@@ -237,6 +243,28 @@ export function RecoveryCenterPage({
         <p className="section-note">
           Content-addressed storage keeps one verified object per unique file. Daily, weekly, and monthly retention is applied automatically.
         </p>
+        <div className="service-status">
+          <div>
+            <strong>Where new restore points are saved</strong>
+            <span>{backupDirectory || "PocketDock's data folder on this PC. Choose another drive to survive a disk failure."}</span>
+          </div>
+          <button
+            className="secondary-button"
+            disabled={Boolean(recoveryAction)}
+            onClick={() => void runRecoveryAction("location", onChooseBackupDirectory)}
+          >
+            <FolderOpen size={15} /> Choose folder
+          </button>
+          {backupDirectory && (
+            <button
+              className="secondary-button"
+              disabled={Boolean(recoveryAction)}
+              onClick={() => void runRecoveryAction("location", onUseDefaultBackupDirectory)}
+            >
+              Use default
+            </button>
+          )}
+        </div>
         {snapshots.length ? snapshots.slice(0, 12).map((snapshot) => (
           <article className="restore-point" key={snapshot.id}>
             <div><ArchiveRestore size={18} /></div>

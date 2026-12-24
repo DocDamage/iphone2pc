@@ -64,7 +64,7 @@ describe("watch folder checkpoints", () => {
     openStores.push(store);
     await store.load();
     const processFiles = vi.fn(async () => undefined);
-    const service = new WatchFolderService(store, processFiles);
+    const service = new WatchFolderService(store, processFiles, () => true, 0);
 
     const folder = await service.create(watchDirectory);
     expect(processFiles).not.toHaveBeenCalled();
@@ -81,7 +81,7 @@ describe("watch folder checkpoints", () => {
       .fn<(paths: string[]) => Promise<void>>()
       .mockRejectedValueOnce(new Error("share registration failed"))
       .mockResolvedValue(undefined);
-    const service = new WatchFolderService(store, processFiles);
+    const service = new WatchFolderService(store, processFiles, () => true, 0);
 
     await expect(service.scan(folder.id)).rejects.toThrow(
       "share registration failed"
@@ -101,7 +101,7 @@ describe("watch folder checkpoints", () => {
   it("does not reprocess unchanged files after the service and store restart", async () => {
     const { stateDirectory, folder, store } = await createFixture();
     const firstProcessor = vi.fn(async () => undefined);
-    const firstService = new WatchFolderService(store, firstProcessor);
+    const firstService = new WatchFolderService(store, firstProcessor, () => true, 0);
     await firstService.scan(folder.id);
     expect(firstProcessor).toHaveBeenCalledOnce();
 
@@ -112,7 +112,9 @@ describe("watch folder checkpoints", () => {
     const restartedProcessor = vi.fn(async () => undefined);
     const restartedService = new WatchFolderService(
       restartedStore,
-      restartedProcessor
+      restartedProcessor,
+      () => true,
+      0
     );
 
     await restartedService.scan(folder.id);
@@ -122,7 +124,7 @@ describe("watch folder checkpoints", () => {
 
   it("removes persisted checkpoints with their watch folder", async () => {
     const { folder, store } = await createFixture();
-    const service = new WatchFolderService(store, async () => undefined);
+    const service = new WatchFolderService(store, async () => undefined, () => true, 0);
     await service.scan(folder.id);
     expect(store.getWatchFolderFingerprints(folder.id).size).toBe(1);
 
