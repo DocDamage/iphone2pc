@@ -1,8 +1,8 @@
 {
   "name": "brace-expansion",
-  "version": "5.0.8-pocketdock.1",
+  "version": "5.1.6-pocketdock.1",
   "private": true,
-  "description": "CommonJS-compatible facade for the patched brace-expansion 5.0.8 implementation.",
+  "description": "CommonJS-compatible facade for the patched brace-expansion 5.1.6 implementation.",
   "main": "index.cjs",
   "module": "index.mjs",
   "exports": {
@@ -16,6 +16,6 @@
     "node": "20 || >=22"
   },
   "dependencies": {
-    "brace-expansion-secure": "npm:brace-expansion@5.0.8"
+    "brace-expansion-secure": "npm:brace-expansion@5.1.6"
   }
 }

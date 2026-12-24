@@ -46,8 +46,7 @@ describe("SQLite state store", () => {
         automaticBackup: false,
         remoteAccess: false,
         browseFiles: false,
-        fileProvider: false,
-        fileRequests: true
+        fileProvider: false
       }
     });
     const rule = await first.addAutomationRule({
@@ -214,8 +213,7 @@ describe("SQLite state store", () => {
         automaticBackup: false,
         remoteAccess: false,
         browseFiles: false,
-        fileProvider: false,
-        fileRequests: true
+        fileProvider: false
       }
     });
     await first.replacePhoneMusicLibrary({
@@ -267,7 +265,7 @@ describe("SQLite state store", () => {
     const second = new StateStore(root);
     openStores.push(second);
     await second.load();
-    expect(second.databaseSchemaVersion()).toBe(7);
+    expect(second.databaseSchemaVersion()).toBe(8);
     expect(second.getPhoneMusicLibraries(Date.parse("2026-07-29T12:01:02.000Z"))).toEqual([
       expect.objectContaining({
         deviceId: "phone-1",

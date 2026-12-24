@@ -5,7 +5,6 @@ import { createReadStream } from "node:fs";
 import {
   access,
   appendFile,
-  copyFile,
   open,
   readFile,
   readdir,
@@ -13,9 +12,15 @@ import {
   rm,
   stat,
   statfs,
+  utimes,
   writeFile
 } from "node:fs/promises";
-import express, { type NextFunction, type Request, type Response } from "express";
+import express, {
+  type NextFunction,
+  type Request,
+  type RequestHandler,
+  type Response
+} from "express";
 import { z } from "zod";
 import Bonjour from "bonjour-service";
 import { PairingManager, type SessionInfo } from "./security.js";
@@ -24,6 +29,7 @@ import {
   contentDispositionFileName,
   ensureDirectory,
   getFileSize,
+  moveFileAcrossVolumes,
   resolveDestinationPath,
   sanitizeFileName,
   sanitizeRelativeDirectory,
@@ -38,7 +44,13 @@ import {
   sha256File
 } from "./crypto-utils.js";
 import { defaultDevicePermissions, StateStore } from "./store.js";
+import { RollingSpeedEstimator } from "./speed-estimator.js";
 import { SyncService } from "./sync-service.js";
+import {
+  EMPTY_BODY_SHA256,
+  RequestSignatureVerifier,
+  type SignatureFailure
+} from "./request-signing.js";
 import type { ProductivityService } from "./productivity-service.js";
 import type {
   ActiveTransfer,
@@ -287,6 +299,15 @@ function formatError(error: unknown): string {
   return error instanceof Error ? error.message : "Unknown transfer error.";
 }
 
+/** Undefined for malformed JSON, which every route schema then rejects as invalid input. */
+function parseJson(body: Buffer): unknown {
+  try {
+    return JSON.parse(body.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
 async function fileExists(filePath: string): Promise<boolean> {
   try {
     await access(filePath);
@@ -351,8 +372,21 @@ function matchingRule(
 export class TransferService {
   private readonly pairing = new PairingManager();
   private readonly uploads = new Map<string, PendingUpload>();
+  private readonly uploadSpeedEstimators = new Map<string, RollingSpeedEstimator>();
   private readonly writingUploads = new Set<string>();
+  /** Disk writes in progress, so a cancel never races a chunk that recreates its file. */
+  private readonly diskWrites = new Map<string, Promise<void>>();
+  /** Lets a phone that lost the response ask again without hashing or saving twice. */
+  private readonly completions = new Map<
+    string,
+    Promise<{ status: number; body: Record<string, unknown> }>
+  >();
+  private readonly signatures = new RequestSignatureVerifier();
   private readonly fileRequestReservations = new Map<string, number>();
+  private readonly privateLinkGrants = new Map<
+    string,
+    { nextOffset: number; expiresAt: number }
+  >();
   private readonly stagingDirectory: string;
   private readonly fallbackDirectory: string;
   private server: http.Server | null = null;
@@ -408,16 +442,7 @@ export class TransferService {
     const app = this.createApp();
     this.server = http.createServer(app);
     this.actualPort = await this.listen(this.server, this.settings.port);
-    if (getLanAddresses().length > 0) {
-      this.bonjour = new Bonjour();
-      this.advertisedService = this.bonjour.publish({
-        name: this.settings.deviceName,
-        type: "pocketdock",
-        protocol: "tcp",
-        port: this.actualPort,
-        txt: { version: "2", encryption: "aes-256-gcm" }
-      });
-    }
+    this.refreshAdvertisement();
     this.emit({ type: "connection-updated" });
   }
 
@@ -426,16 +451,43 @@ export class TransferService {
     const server = this.server;
     this.server = null;
     this.actualPort = null;
+    this.stopAdvertisement();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    this.emit({ type: "connection-updated" });
+  }
+
+  /** Announces the PC again on whichever networks are available now. */
+  refreshAdvertisement(): void {
+    this.stopAdvertisement();
+    if (!this.server || !this.actualPort || getLanAddresses().length === 0) return;
     try {
-      this.advertisedService?.stop();
+      this.bonjour = new Bonjour();
+      this.advertisedService = this.bonjour.publish({
+        name: this.settings.deviceName,
+        type: "pocketdock",
+        protocol: "tcp",
+        port: this.actualPort,
+        txt: { version: "2", encryption: "aes-256-gcm" }
+      });
+    } catch {
+      // Discovery is optional; QR pairing and saved addresses keep working.
+      this.stopAdvertisement();
+    }
+  }
+
+  isAdvertising(): boolean {
+    return this.advertisedService !== null;
+  }
+
+  private stopAdvertisement(): void {
+    try {
+      this.advertisedService?.stop?.();
       this.bonjour?.destroy();
     } catch {
       // Network adapters can disappear while Windows is sleeping or changing networks.
     }
     this.advertisedService = null;
     this.bonjour = null;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    this.emit({ type: "connection-updated" });
   }
 
   async restart(): Promise<void> {
@@ -545,7 +597,7 @@ export class TransferService {
     );
     await ensureDirectory(directory);
     const destination = await uniqueFilePath(path.join(directory, sanitizeFileName(upload.fileName)));
-    await rename(upload.pendingPath, destination);
+    await moveFileAcrossVolumes(upload.pendingPath, destination);
     const approved: FileRequestUpload = {
       ...upload,
       status: "approved",
@@ -622,7 +674,7 @@ export class TransferService {
         : null;
     return {
       running: Boolean(this.server),
-      url: baseUrl ? `${baseUrl}#key=${this.store.getTransferSecret()}` : null,
+      url: baseUrl ? `${baseUrl}#key=${this.store.getPairingSecret()}` : null,
       pin: this.pairing.getPin(),
       port: this.actualPort,
       addresses,
@@ -640,6 +692,8 @@ export class TransferService {
     const upload = this.uploads.get(id);
     if (!upload) return;
     upload.paused = true;
+    upload.speedBytesPerSecond = 0;
+    this.uploadSpeedEstimators.get(id)?.reset();
     await this.saveUpload(upload);
     this.emit({ type: "upload-progress", payload: this.toActiveTransfer(upload) });
   }
@@ -648,18 +702,24 @@ export class TransferService {
     const upload = this.uploads.get(id);
     if (!upload) return;
     upload.paused = false;
+    this.uploadSpeedEstimators.get(id)?.reset();
     await this.saveUpload(upload);
     this.emit({ type: "upload-progress", payload: this.toActiveTransfer(upload) });
   }
 
   async cancelTransfer(id: string): Promise<void> {
+    // A transfer that is already being verified and saved is past the point of cancelling.
+    if (this.completions.has(id)) await this.completions.get(id);
     const upload = this.uploads.get(id);
     if (!upload) return;
+    // Remove it first so an in-flight chunk stops, then wait for any write under way.
+    this.uploads.delete(upload.id);
+    this.uploadSpeedEstimators.delete(upload.id);
+    await this.diskWrites.get(upload.id);
     await Promise.all([
       rm(upload.tempPath, { force: true }),
       rm(upload.metaPath, { force: true })
     ]);
-    this.uploads.delete(upload.id);
     await this.store.upsertTransfer(this.toRecord(upload, "cancelled"));
     this.emit({ type: "upload-cancelled", payload: { id: upload.id, cancelled: true } });
   }
@@ -810,6 +870,13 @@ export class TransferService {
           this.store.getTrustedDevices().find((device) => device.id === deviceId)?.permissions ??
           defaultDevicePermissions()
       });
+      const deviceTransferKey = this.store.createDeviceTransferKey(deviceId);
+      const wrappedTransferKey = encryptTransferChunk(
+        this.store.getPairingSecret(),
+        `device-key:${deviceId}`,
+        0,
+        Buffer.from(deviceTransferKey, "utf8")
+      );
       this.setSessionCookie(response, paired.token);
       response.json({
         token: paired.token,
@@ -818,13 +885,19 @@ export class TransferService {
         expiresAt: paired.expiresAt,
         pcName: this.settings.deviceName,
         encryptionRequired: this.settings.encryptTransfers,
-        integrityRequired: this.settings.verifyIntegrity
+        integrityRequired: this.settings.verifyIntegrity,
+        encryptedTransferKey: {
+          iv: wrappedTransferKey.iv,
+          payload: wrappedTransferKey.payload.toString("base64url"),
+          plainLength: Buffer.byteLength(deviceTransferKey, "utf8")
+        }
       });
       this.emit({ type: "connection-updated" });
     });
 
-    app.post("/api/reconnect", express.json({ limit: "16kb" }), async (request, response) => {
-      const parsed = reconnectSchema.safeParse(request.body);
+    app.post("/api/reconnect", express.raw({ type: "*/*", limit: "16kb" }), async (request, response) => {
+      const rawBody = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
+      const parsed = reconnectSchema.safeParse(parseJson(rawBody));
       if (!parsed.success || !this.settings.trustedDeviceAutoConnect) {
         response.status(401).json({ error: "Scan PocketDock again to reconnect." });
         return;
@@ -837,6 +910,8 @@ export class TransferService {
         response.status(401).json({ error: "This device is no longer trusted." });
         return;
       }
+      if (!this.verifySignature(request, response, deviceId)) return;
+      if (!this.signedBodyMatches(response, rawBody)) return;
       const address = request.ip || request.socket.remoteAddress || "unknown";
       const session = this.pairing.createSession(trusted.name, address, trusted.id);
       await this.store.upsertTrustedDevice({
@@ -905,7 +980,10 @@ export class TransferService {
     });
 
     app.get("/api/public-links/:id/files/:fileId/chunk", async (request, response) => {
-      const link = this.validatePrivateLink(request);
+      const offset = Number(request.query.offset ?? 0);
+      const length = Math.min(Number(request.query.length ?? 4 * 1024 * 1024), 4 * 1024 * 1024);
+      const isInitialChunk = offset === 0;
+      const link = this.validatePrivateLink(request, !isInitialChunk);
       const file = this
         .getSharedFiles()
         .find(
@@ -917,8 +995,6 @@ export class TransferService {
         response.status(404).json({ error: "The private file is unavailable." });
         return;
       }
-      const offset = Number(request.query.offset ?? 0);
-      const length = Math.min(Number(request.query.length ?? 4 * 1024 * 1024), 4 * 1024 * 1024);
       if (
         !Number.isSafeInteger(offset) ||
         offset < 0 ||
@@ -929,11 +1005,54 @@ export class TransferService {
         response.status(400).json({ error: "Invalid download range." });
         return;
       }
+      const grantKey = `${link.id}:${file.id}`;
+      const now = Date.now();
+      if (!isInitialChunk) {
+        const grant = this.privateLinkGrants.get(grantKey);
+        if (!grant || grant.expiresAt <= now || offset !== grant.nextOffset) {
+          this.privateLinkGrants.delete(grantKey);
+          response.status(401).json({ error: "This private link download has reached its limit." });
+          return;
+        }
+      }
       const handle = await open(file.path, "r");
       try {
         const buffer = Buffer.alloc(Math.min(length, file.size - offset));
         const result = await handle.read(buffer, 0, buffer.length, offset);
         const plaintext = buffer.subarray(0, result.bytesRead);
+        if (isInitialChunk) {
+          await this.store.upsertPrivateShareLink({
+            ...link,
+            downloads: Math.min(link.maxDownloads, link.downloads + 1)
+          });
+          const delivery = this.store
+            .getProducerPackages()
+            .find((item) => item.portalLinkId === link.id);
+          if (delivery) {
+            await this.store.upsertProducerPackage({
+              ...delivery,
+              downloadCount: (delivery.downloadCount ?? 0) + 1
+            });
+          }
+          if (plaintext.length < file.size) {
+            this.privateLinkGrants.set(grantKey, {
+              nextOffset: plaintext.length,
+              expiresAt: now + 15 * 60 * 1_000
+            });
+          } else {
+            this.privateLinkGrants.delete(grantKey);
+          }
+        } else {
+          const nextOffset = offset + plaintext.length;
+          if (nextOffset >= file.size) {
+            this.privateLinkGrants.delete(grantKey);
+          } else {
+            this.privateLinkGrants.set(grantKey, {
+              nextOffset,
+              expiresAt: now + 15 * 60 * 1_000
+            });
+          }
+        }
         const encrypted = encryptTransferChunk(
           this.privateLinkKey(link.id),
           file.id,
@@ -950,23 +1069,10 @@ export class TransferService {
     });
 
     app.post("/api/public-links/:id/files/:fileId/complete", async (request, response) => {
-      const link = this.validatePrivateLink(request);
+      const link = this.validatePrivateLink(request, true);
       if (!link || !link.sharedFileIds.includes(request.params.fileId)) {
         response.status(401).json({ error: "This private link is invalid or has expired." });
         return;
-      }
-      await this.store.upsertPrivateShareLink({
-        ...link,
-        downloads: Math.min(link.maxDownloads, link.downloads + 1)
-      });
-      const delivery = this.store
-        .getProducerPackages()
-        .find((item) => item.portalLinkId === link.id);
-      if (delivery) {
-        await this.store.upsertProducerPackage({
-          ...delivery,
-          downloadCount: (delivery.downloadCount ?? 0) + 1
-        });
       }
       response.json({ complete: true });
     });
@@ -1024,11 +1130,30 @@ export class TransferService {
         response.status(401).json({ error: "This file request is unavailable or complete." });
         return;
       }
+      const encryptedMode = request.headers["x-pocketdock-encrypted"] === "chunked-aes-256-gcm";
+      if (this.settings.encryptTransfers && !encryptedMode) {
+        response.status(426).json({ error: "Encrypted file request upload is required." });
+        return;
+      }
       const fileName = sanitizeFileName(
         decodeURIComponent(String(request.headers["x-pocketdock-file-name"] ?? "Uploaded file"))
       );
+      const declaredPlainHeader = request.headers["x-pocketdock-plain-size"];
+      const declaredPlainSize =
+        declaredPlainHeader === undefined ? undefined : Number(declaredPlainHeader);
+      if (
+        declaredPlainSize !== undefined &&
+        (!Number.isSafeInteger(declaredPlainSize) || declaredPlainSize <= 0)
+      ) {
+        response.status(400).json({ error: "The declared file size is invalid." });
+        return;
+      }
+      if (declaredPlainSize !== undefined && declaredPlainSize > fileRequest.maxFileSize) {
+        response.status(413).json({ error: "This file exceeds the request size limit." });
+        return;
+      }
       const declaredSize = Number(request.headers["content-length"] ?? 0);
-      if (declaredSize > fileRequest.maxFileSize) {
+      if (!encryptedMode && declaredSize > fileRequest.maxFileSize) {
         response.status(413).json({ error: "This file exceeds the request size limit." });
         return;
       }
@@ -1042,20 +1167,70 @@ export class TransferService {
         const handle = await open(temporaryPath, "wx");
         const hasher = crypto.createHash("sha256");
         let size = 0;
+        let errorStatus = 413;
         try {
-          for await (const raw of request) {
-            const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-            size += chunk.length;
-            if (size > fileRequest.maxFileSize) {
-              throw new Error("This file exceeds the request size limit.");
+          if (encryptedMode) {
+            const key = this.fileRequestKey(fileRequest.id);
+            const aadId = `file-request:${fileRequest.id}`;
+            let pending = Buffer.alloc(0);
+            for await (const raw of request) {
+              const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+              pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+              while (pending.length >= 16) {
+                const plainLength = pending.readUInt32BE(0);
+                if (plainLength <= 0 || plainLength > 8 * 1024 * 1024) {
+                  errorStatus = 400;
+                  throw new Error("Invalid encrypted file request chunk.");
+                }
+                if (size + plainLength > fileRequest.maxFileSize) {
+                  errorStatus = 413;
+                  throw new Error("This file exceeds the request size limit.");
+                }
+                const frameLength = 16 + plainLength + 16;
+                if (pending.length < frameLength) break;
+                const iv = pending.subarray(4, 16).toString("base64url");
+                const payload = pending.subarray(16, frameLength);
+                let plaintext: Buffer;
+                try {
+                  plaintext = decryptTransferChunk(key, aadId, size, plainLength, iv, payload);
+                } catch {
+                  errorStatus = 400;
+                  throw new Error("Could not decrypt the file request upload.");
+                }
+                hasher.update(plaintext);
+                await handle.write(plaintext);
+                size += plaintext.length;
+                pending = pending.subarray(frameLength);
+              }
+              if (pending.length > 8 * 1024 * 1024 + 64) {
+                errorStatus = 400;
+                throw new Error("Encrypted file request frame is too large.");
+              }
             }
-            hasher.update(chunk);
-            await handle.write(chunk);
+            if (pending.length > 0) {
+              errorStatus = 400;
+              throw new Error("Encrypted file request stream ended mid-chunk.");
+            }
+            if (declaredPlainSize !== undefined && size !== declaredPlainSize) {
+              errorStatus = 400;
+              throw new Error("Encrypted file request upload was truncated.");
+            }
+          } else {
+            for await (const raw of request) {
+              const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+              size += chunk.length;
+              if (size > fileRequest.maxFileSize) {
+                errorStatus = 413;
+                throw new Error("This file exceeds the request size limit.");
+              }
+              hasher.update(chunk);
+              await handle.write(chunk);
+            }
           }
         } catch (error) {
           await handle.close();
           await rm(temporaryPath, { force: true });
-          response.status(413).json({ error: formatError(error) });
+          response.status(errorStatus).json({ error: formatError(error) });
           return;
         }
         await handle.close();
@@ -1074,7 +1249,7 @@ export class TransferService {
           );
           await ensureDirectory(directory);
           savedPath = await uniqueFilePath(path.join(directory, fileName));
-          await rename(temporaryPath, savedPath);
+          await moveFileAcrossVolumes(temporaryPath, savedPath);
           pendingPath = undefined;
           status = "approved";
         }
@@ -1083,7 +1258,11 @@ export class TransferService {
           requestId: fileRequest.id,
           fileName,
           size,
-          mimeType: String(request.headers["content-type"] ?? mimeTypeFor(fileName)).slice(0, 512),
+          mimeType: String(
+            request.headers["x-pocketdock-file-mime"] ??
+              request.headers["content-type"] ??
+              mimeTypeFor(fileName)
+          ).slice(0, 512),
           sha256: hasher.digest("hex"),
           receivedAt: new Date().toISOString(),
           status,
@@ -1181,7 +1360,9 @@ export class TransferService {
           enabled: this.settings.backupScheduleEnabled,
           start: this.settings.backupWindowStart,
           end: this.settings.backupWindowEnd,
-          allowedNow: this.productivityService?.backupAllowed() ?? true
+          allowedNow: this.productivityService?.backupAllowed() ?? true,
+          pauseOnBattery: this.settings.pauseBackupOnBattery,
+          pauseOnMeteredNetwork: this.settings.pauseBackupOnMeteredNetwork
         },
         transport: await this.productivityService?.transportStatus()
       });
@@ -1241,7 +1422,7 @@ export class TransferService {
           MAX_PHONE_MUSIC_INVENTORY_ENCRYPTED_BYTES
         );
         const plaintext = decryptTransferChunk(
-          this.store.getTransferSecret(),
+          this.transferKeyForDevice(session.deviceId),
           `music-inventory:${session.deviceId}`,
           0,
           plainLength,
@@ -1420,7 +1601,7 @@ export class TransferService {
 
     app.post(
       "/api/studio/packages/:id/review",
-      express.json({ limit: "16kb" }),
+      this.signedJson({ limit: "16kb" }),
       async (request, response) => {
         const parsed = studioReviewSchema.safeParse(request.body);
         const current = this.store
@@ -1471,8 +1652,9 @@ export class TransferService {
       try {
         const buffer = Buffer.alloc(Math.min(length, track.size - offset));
         const result = await handle.read(buffer, 0, buffer.length, offset);
+        const session = response.locals.session as SessionInfo;
         const encrypted = encryptTransferChunk(
-          this.store.getTransferSecret(),
+          this.transferKeyForDevice(session.deviceId),
           `studio:${packageItem!.id}:${track.sha256}`,
           offset,
           buffer.subarray(0, result.bytesRead)
@@ -1506,8 +1688,9 @@ export class TransferService {
         try {
           const buffer = Buffer.alloc(Math.min(length, info.size - offset));
           const result = await handle.read(buffer, 0, buffer.length, offset);
+          const session = response.locals.session as SessionInfo;
           const encrypted = encryptTransferChunk(
-            this.store.getTransferSecret(),
+            this.transferKeyForDevice(session.deviceId),
             `drive:${relativePath}`,
             offset,
             buffer.subarray(0, result.bytesRead)
@@ -1524,7 +1707,7 @@ export class TransferService {
       }
     });
 
-    app.post("/api/drive/folder", express.json({ limit: "32kb" }), async (request, response) => {
+    app.post("/api/drive/folder", this.signedJson({ limit: "32kb" }), async (request, response) => {
       if (!this.productivityService || !this.permission(response, "fileProvider")) {
         response.status(403).json({ error: "Drive changes are disabled for this device." });
         return;
@@ -1541,7 +1724,7 @@ export class TransferService {
       }
     });
 
-    app.post("/api/drive/rename", express.json({ limit: "32kb" }), async (request, response) => {
+    app.post("/api/drive/rename", this.signedJson({ limit: "32kb" }), async (request, response) => {
       if (!this.productivityService || !this.permission(response, "fileProvider")) {
         response.status(403).json({ error: "Drive changes are disabled for this device." });
         return;
@@ -1561,7 +1744,7 @@ export class TransferService {
       }
     });
 
-    app.post("/api/drive/archive", express.json({ limit: "32kb" }), async (request, response) => {
+    app.post("/api/drive/archive", this.signedJson({ limit: "32kb" }), async (request, response) => {
       if (!this.productivityService || !this.permission(response, "fileProvider")) {
         response.status(403).json({ error: "Drive changes are disabled for this device." });
         return;
@@ -1617,9 +1800,10 @@ export class TransferService {
         try {
           const buffer = Buffer.alloc(Math.min(length, info.size - offset));
           const result = await handle.read(buffer, 0, buffer.length, offset);
+          const session = response.locals.session as SessionInfo;
           const identifier = `sync:${request.params.id}:${relativePath}`;
           const encrypted = encryptTransferChunk(
-            this.store.getTransferSecret(),
+            this.transferKeyForDevice(session.deviceId),
             identifier,
             offset,
             buffer.subarray(0, result.bytesRead)
@@ -1638,7 +1822,7 @@ export class TransferService {
 
     app.post(
       "/api/sync/:id/archive",
-      express.json({ limit: "1mb" }),
+      this.signedJson({ limit: "1mb" }),
       async (request, response) => {
         const paths = z.array(z.string().max(4_096)).max(10_000).safeParse(request.body?.paths);
         if (!paths.success) {
@@ -1646,7 +1830,7 @@ export class TransferService {
           return;
         }
         try {
-          await this.syncService.archiveDeleted(request.params.id, paths.data);
+          await this.syncService.archiveDeleted(String(request.params.id), paths.data);
           response.json({ archived: paths.data.length });
         } catch (error) {
           response.status(400).json({ error: formatError(error) });
@@ -1654,7 +1838,7 @@ export class TransferService {
       }
     );
 
-    app.post("/api/uploads", express.json({ limit: "32kb" }), async (request, response) => {
+    app.post("/api/uploads", this.signedJson({ limit: "32kb" }), async (request, response) => {
       const parsed = uploadStartSchema.safeParse(request.body);
       if (!parsed.success) {
         response.status(400).json({ error: "The selected file has invalid details." });
@@ -1686,13 +1870,19 @@ export class TransferService {
         }
         const relativeDirectory = path.dirname(parsed.data.relativePath);
         const originalRelative = relativeDirectory === "." ? "" : relativeDirectory;
-        const organizedRelative = this.organizedDirectory(
-          parsed.data.name,
-          parsed.data.type,
-          parsed.data.lastModified,
-          session.deviceName,
-          originalRelative
-        );
+        // A synced file must land at exactly the path the phone sent. General receive
+        // preferences would move or rename it, and the next sync would read that as a deletion.
+        const syncProfileId = parsed.data.syncProfileId;
+        const conflictPolicy = syncProfileId ? "replace" : this.settings.conflictPolicy;
+        const organizedRelative = syncProfileId
+          ? sanitizeRelativeDirectory(originalRelative)
+          : this.organizedDirectory(
+              parsed.data.name,
+              parsed.data.type,
+              parsed.data.lastModified,
+              session.deviceName,
+              originalRelative
+            );
         const fingerprint = crypto
           .createHash("sha256")
           .update(
@@ -1701,7 +1891,8 @@ export class TransferService {
               parsed.data.name,
               parsed.data.size,
               parsed.data.lastModified,
-              originalRelative
+              originalRelative,
+              ...(syncProfileId ? [syncProfileId] : [])
             ].join("\u0000")
           )
           .digest("hex");
@@ -1725,7 +1916,7 @@ export class TransferService {
           destinationRoot,
           parsed.data.name,
           organizedRelative,
-          this.settings.conflictPolicy
+          conflictPolicy
         );
         if (destination.skipped) {
           response.status(409).json({ code: "EXISTS", error: "A file with that name already exists." });
@@ -1750,7 +1941,7 @@ export class TransferService {
           protocolVersion: parsed.data.protocolVersion,
           paused: false,
           speedBytesPerSecond: 0,
-          conflictPolicy: this.settings.conflictPolicy,
+          conflictPolicy,
           tempPath: path.join(this.stagingDirectory, `${id}.part`),
           finalPath: destination.finalPath,
           metaPath: path.join(this.stagingDirectory, `${id}.json`)
@@ -1837,10 +2028,11 @@ export class TransferService {
       this.writingUploads.add(upload.id);
       const started = Date.now();
       try {
+        const session = response.locals.session as SessionInfo;
         const payload = await readRequestBody(request, maximumBody);
         const plaintext = upload.encrypted
           ? decryptTransferChunk(
-              this.store.getTransferSecret(),
+              this.transferKeyForDevice(session.deviceId),
               upload.id,
               upload.received,
               plainLength,
@@ -1848,11 +2040,32 @@ export class TransferService {
               payload
             )
           : payload;
-        await appendFile(upload.tempPath, plaintext);
-        upload.received = await getFileSize(upload.tempPath);
-        const elapsedSeconds = Math.max(0.001, (Date.now() - new Date(upload.createdAt).getTime()) / 1000);
-        upload.speedBytesPerSecond = upload.received / elapsedSeconds;
-        await this.saveUpload(upload);
+        if (this.uploads.get(upload.id) !== upload) {
+          response.status(410).json({ code: "CANCELLED", error: "This transfer was cancelled." });
+          return;
+        }
+        const write = (async () => {
+          await appendFile(upload.tempPath, plaintext);
+          upload.received = await getFileSize(upload.tempPath);
+          await this.saveUpload(upload);
+        })();
+        const settled = write.catch(() => undefined);
+        this.diskWrites.set(upload.id, settled);
+        try {
+          await write;
+        } finally {
+          if (this.diskWrites.get(upload.id) === settled) this.diskWrites.delete(upload.id);
+        }
+        if (this.uploads.get(upload.id) !== upload) {
+          response.status(410).json({ code: "CANCELLED", error: "This transfer was cancelled." });
+          return;
+        }
+        let estimator = this.uploadSpeedEstimators.get(upload.id);
+        if (!estimator) {
+          estimator = new RollingSpeedEstimator(5_000);
+          this.uploadSpeedEstimators.set(upload.id, estimator);
+        }
+        upload.speedBytesPerSecond = estimator.record(plaintext.length, started, Date.now());
         this.emit({ type: "upload-progress", payload: this.toActiveTransfer(upload) });
 
         if (this.settings.bandwidthLimitMbps > 0) {
@@ -1872,8 +2085,11 @@ export class TransferService {
           readyForVerification: upload.received === upload.size
         });
       } catch (error) {
+        if (this.uploads.get(upload.id) !== upload) {
+          response.status(410).json({ code: "CANCELLED", error: "This transfer was cancelled." });
+          return;
+        }
         upload.received = await getFileSize(upload.tempPath).catch(() => upload.received);
-        await this.saveUpload(upload).catch(() => undefined);
         response.status(500).json({ error: formatError(error), expectedOffset: upload.received });
       } finally {
         this.writingUploads.delete(upload.id);
@@ -1882,9 +2098,16 @@ export class TransferService {
 
     app.post(
       "/api/uploads/:id/complete",
-      express.json({ limit: "8kb" }),
+      this.signedJson({ limit: "8kb" }),
       async (request, response) => {
-        const upload = this.uploads.get(request.params.id);
+        const id = String(request.params.id);
+        const earlier = this.completions.get(id);
+        if (earlier) {
+          const result = await earlier;
+          response.status(result.status).json(result.body);
+          return;
+        }
+        const upload = this.uploads.get(id);
         if (!upload) {
           response.status(404).json({ error: "Transfer not found." });
           return;
@@ -1902,62 +2125,18 @@ export class TransferService {
           response.status(400).json({ error: "A SHA-256 verification hash is required." });
           return;
         }
-        try {
-          const serverHash = await sha256File(upload.tempPath);
-          if (parsed.data.sha256 && !secureHexEqual(serverHash, parsed.data.sha256)) {
-            response.status(422).json({
-              code: "HASH_MISMATCH",
-              expectedOffset: 0,
-              error: "Integrity verification failed. Retry the transfer."
-            });
-            return;
+        const completion = this.completeUpload(upload, parsed.data.sha256);
+        this.completions.set(id, completion);
+        const result = await completion;
+        if (result.status !== 200) this.completions.delete(id);
+        else {
+          while (this.completions.size > 500) {
+            const oldest = this.completions.keys().next().value;
+            if (oldest === undefined) break;
+            this.completions.delete(oldest);
           }
-          const duplicate =
-            this.settings.duplicatePolicy === "skip-identical"
-              ? this.store.findTransferByHash(serverHash, upload.size)
-              : null;
-          if (
-            duplicate?.savedPath &&
-            (await this.fileMatchesHash(duplicate.savedPath, serverHash))
-          ) {
-            await Promise.all([
-              rm(upload.tempPath, { force: true }),
-              rm(upload.metaPath, { force: true })
-            ]);
-            this.uploads.delete(upload.id);
-            await this.store.upsertTransfer({
-              ...this.toRecord(upload, "completed"),
-              savedPath: duplicate.savedPath,
-              sha256: serverHash,
-              verified: true,
-              duplicateOf: duplicate.id
-            });
-            this.emit({
-              type: "upload-completed",
-              payload: {
-                ...this.toActiveTransfer(upload),
-                savedPath: duplicate.savedPath,
-                duplicate: true
-              }
-            });
-            response.json({
-              complete: true,
-              duplicate: true,
-              sha256: serverHash,
-              savedAs: path.basename(duplicate.savedPath)
-            });
-            return;
-          }
-          const finalPath = await this.finalizeUpload(upload, serverHash);
-          response.json({
-            complete: true,
-            duplicate: false,
-            sha256: serverHash,
-            savedAs: path.basename(finalPath)
-          });
-        } catch (error) {
-          response.status(500).json({ error: formatError(error) });
         }
+        response.status(result.status).json(result.body);
       }
     );
 
@@ -2016,8 +2195,9 @@ export class TransferService {
         const buffer = Buffer.alloc(Math.min(length, file.size - offset));
         const result = await handle.read(buffer, 0, buffer.length, offset);
         const plaintext = buffer.subarray(0, result.bytesRead);
+        const session = response.locals.session as SessionInfo;
         const encrypted = encryptTransferChunk(
-          this.store.getTransferSecret(),
+          this.transferKeyForDevice(session.deviceId),
           file.id,
           offset,
           plaintext
@@ -2081,7 +2261,7 @@ export class TransferService {
       const session = response.locals.session as SessionInfo;
       const plaintext = Buffer.from(JSON.stringify(this.store.getClipboardEntries()), "utf8");
       const encrypted = encryptTransferChunk(
-        this.store.getTransferSecret(),
+        this.transferKeyForDevice(session.deviceId),
         `clipboard:${session.deviceId}`,
         0,
         plaintext
@@ -2102,7 +2282,7 @@ export class TransferService {
         const body = await readRequestBody(request, 300_016);
         const plainLength = Number(request.headers["x-pocketdock-plain-length"] ?? 0);
         const plaintext = decryptTransferChunk(
-          this.store.getTransferSecret(),
+          this.transferKeyForDevice(session.deviceId),
           `clipboard:${session.deviceId}`,
           0,
           plainLength,
@@ -2131,7 +2311,7 @@ export class TransferService {
 
     app.patch(
       "/api/clipboard/:id",
-      express.json({ limit: "16kb" }),
+      this.signedJson({ limit: "16kb" }),
       async (request, response) => {
         const parsed = clipboardUpdateSchema.safeParse(request.body);
         if (!parsed.success) {
@@ -2146,7 +2326,7 @@ export class TransferService {
             ? new Date(Date.now() + parsed.data.expiresMinutes * 60_000).toISOString()
             : null;
         }
-        const next = await this.store.updateClipboardEntry(request.params.id, update);
+        const next = await this.store.updateClipboardEntry(String(request.params.id), update);
         if (!next) {
           response.status(404).json({ error: "Clipboard entry not found." });
           return;
@@ -2178,10 +2358,89 @@ export class TransferService {
     return app;
   }
 
+  /** Never rejects, so a repeated request can safely share the first one's outcome. */
+  private async completeUpload(
+    upload: PendingUpload,
+    expectedHash?: string
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    try {
+      const serverHash = await sha256File(upload.tempPath);
+      if (expectedHash && !secureHexEqual(serverHash, expectedHash)) {
+        // Start over. Keeping the damaged bytes would make every retry fail the same way.
+        await writeFile(upload.tempPath, new Uint8Array());
+        upload.received = 0;
+        upload.speedBytesPerSecond = 0;
+        this.uploadSpeedEstimators.get(upload.id)?.reset();
+        await this.saveUpload(upload);
+        this.emit({ type: "upload-progress", payload: this.toActiveTransfer(upload) });
+        return {
+          status: 422,
+          body: {
+            code: "HASH_MISMATCH",
+            expectedOffset: 0,
+            error: "Integrity verification failed. Retry the transfer."
+          }
+        };
+      }
+      // Synced files always need their own copy inside the sync folder.
+      const duplicate =
+        this.settings.duplicatePolicy === "skip-identical" && !upload.syncProfileId
+          ? this.store.findTransferByHash(serverHash, upload.size)
+          : null;
+      if (duplicate?.savedPath && (await this.fileMatchesHash(duplicate.savedPath, serverHash))) {
+        await Promise.all([
+          rm(upload.tempPath, { force: true }),
+          rm(upload.metaPath, { force: true })
+        ]);
+        this.uploads.delete(upload.id);
+        this.uploadSpeedEstimators.delete(upload.id);
+        await this.store.upsertTransfer({
+          ...this.toRecord(upload, "completed"),
+          savedPath: duplicate.savedPath,
+          sha256: serverHash,
+          verified: true,
+          duplicateOf: duplicate.id
+        });
+        this.emit({
+          type: "upload-completed",
+          payload: {
+            ...this.toActiveTransfer(upload),
+            savedPath: duplicate.savedPath,
+            duplicate: true
+          }
+        });
+        return {
+          status: 200,
+          body: {
+            complete: true,
+            duplicate: true,
+            sha256: serverHash,
+            savedAs: path.basename(duplicate.savedPath)
+          }
+        };
+      }
+      const finalPath = await this.finalizeUpload(upload, serverHash);
+      return {
+        status: 200,
+        body: {
+          complete: true,
+          duplicate: false,
+          sha256: serverHash,
+          savedAs: path.basename(finalPath)
+        }
+      };
+    } catch (error) {
+      return { status: 500, body: { error: formatError(error) } };
+    }
+  }
+
   private authenticate(request: Request, response: Response, next: NextFunction): void {
     const session = this.pairing.validate(getBearer(request) ?? getCookie(request, "pd_session"));
     if (!session) {
-      response.status(401).json({ error: "Pair this iPhone again to continue." });
+      response.status(401).json({
+        code: "SESSION_EXPIRED",
+        error: "Pair this iPhone again to continue."
+      });
       return;
     }
     const trusted = this.store
@@ -2192,6 +2451,7 @@ export class TransferService {
       response.status(401).json({ error: "This device has been revoked." });
       return;
     }
+    if (!this.verifySignature(request, response, session.deviceId)) return;
     response.locals.session = session;
     response.locals.permissions = trusted?.permissions ?? defaultDevicePermissions();
     if (
@@ -2206,6 +2466,75 @@ export class TransferService {
     next();
   }
 
+  /**
+   * Proves the caller holds the device key, not just a token that could have been read
+   * off the network. Answers the request itself and returns false when the proof fails.
+   */
+  private verifySignature(request: Request, response: Response, deviceId: string): boolean {
+    const key = this.store.getDeviceTransferKey(deviceId);
+    if (!key) {
+      response.status(401).json({
+        code: "PAIRING_REQUIRED",
+        error: "This device's encryption key is no longer valid. Pair this device again."
+      });
+      return false;
+    }
+    const result = this.signatures.verify(key, {
+      method: request.method,
+      target: request.originalUrl,
+      header: (name) => request.get(name)
+    });
+    if ("contentHash" in result) {
+      response.locals.contentHash = result.contentHash;
+      return true;
+    }
+    // Turning transfer encryption off on the PC also opts out of device proofs,
+    // because browsers without a key can only use the unencrypted protocol.
+    if (result.failure === "SIGNATURE_REQUIRED" && !this.settings.encryptTransfers) return true;
+    const messages: Record<SignatureFailure, string> = {
+      SIGNATURE_REQUIRED: "Update PocketDock on this device, then scan the QR code again.",
+      SIGNATURE_INVALID: "This request could not be verified. Try again.",
+      CLOCK_SKEW: "The clocks on this device and the PC do not match."
+    };
+    response.status(401).json({
+      code: result.failure,
+      error: messages[result.failure],
+      serverTime: Date.now()
+    });
+    return false;
+  }
+
+  private signedBodyMatches(response: Response, body: Buffer): boolean {
+    const declared = response.locals.contentHash as string | undefined;
+    if (declared === undefined) return true;
+    const actual = body.length
+      ? crypto.createHash("sha256").update(body).digest("hex")
+      : EMPTY_BODY_SHA256;
+    if (declared === actual) return true;
+    response.status(401).json({
+      code: "SIGNATURE_INVALID",
+      error: "This request was changed on the way to the PC."
+    });
+    return false;
+  }
+
+  /** express.json() that also checks the body against the signed hash. */
+  private signedJson(options: { limit: string }): RequestHandler {
+    const raw = express.raw({ type: "*/*", limit: options.limit });
+    return (request, response, next) => {
+      raw(request, response, (error?: unknown) => {
+        if (error) {
+          next(error);
+          return;
+        }
+        const body = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
+        if (!this.signedBodyMatches(response, body)) return;
+        request.body = body.length ? parseJson(body) : {};
+        next();
+      });
+    };
+  }
+
   private permission(
     response: Response,
     permission: keyof DevicePermissions
@@ -2214,7 +2543,10 @@ export class TransferService {
     return Boolean((permissions ?? defaultDevicePermissions())[permission]);
   }
 
-  private validatePrivateLink(request: Request): PrivateShareLink | null {
+  private validatePrivateLink(
+    request: Request,
+    allowExhausted = false
+  ): PrivateShareLink | null {
     const link = this.store
       .getPrivateShareLinks()
       .find((entry) => entry.id === request.params.id);
@@ -2223,7 +2555,7 @@ export class TransferService {
       !link ||
       link.revoked ||
       new Date(link.expiresAt).getTime() <= Date.now() ||
-      link.downloads >= link.maxDownloads ||
+      (!allowExhausted && link.downloads >= link.maxDownloads) ||
       !token ||
       !secureHexEqual(link.tokenHash, hashSecret(token))
     ) {
@@ -2274,6 +2606,14 @@ export class TransferService {
     }
   }
 
+  private transferKeyForDevice(deviceId: string): string {
+    const key = this.store.getDeviceTransferKey(deviceId);
+    if (!key) {
+      throw new Error("This device's encryption key is no longer valid. Pair this device again.");
+    }
+    return key;
+  }
+
   private privateLinkToken(id: string): string {
     return crypto
       .createHmac("sha256", Buffer.from(this.store.getTransferSecret(), "base64url"))
@@ -2297,10 +2637,22 @@ export class TransferService {
       .digest("base64url");
   }
 
+  private fileRequestKey(id: string): string {
+    return crypto
+      .createHmac("sha256", Buffer.from(this.store.getTransferSecret(), "base64url"))
+      .update(`file-request-key:${id}`)
+      .digest()
+      .subarray(0, 32)
+      .toString("base64url");
+  }
+
   private fileRequestUrl(id: string): string | undefined {
     const baseUrl = this.localBaseUrl();
     if (!baseUrl) return undefined;
-    const fragment = new URLSearchParams({ token: this.fileRequestToken(id) });
+    const fragment = new URLSearchParams({
+      token: this.fileRequestToken(id),
+      key: this.fileRequestKey(id)
+    });
     return `${baseUrl}request.html?id=${encodeURIComponent(id)}#${fragment.toString()}`;
   }
 
@@ -2374,29 +2726,37 @@ export class TransferService {
         finalPath = await uniqueFilePath(finalPath);
       }
       await ensureDirectory(path.dirname(finalPath));
-      if (conflictPolicy === "replace" && (await fileExists(finalPath))) {
+      if (upload.syncProfileId && (await fileExists(finalPath))) {
+        // Keep the PC version recoverable even if it changed after the phone compared folders.
+        const archivedPath = await this.syncService.archiveReplaced(upload.syncProfileId, finalPath);
+        try {
+          await moveFileAcrossVolumes(upload.tempPath, finalPath);
+        } catch (error) {
+          await rename(archivedPath, finalPath).catch(() => undefined);
+          throw error;
+        }
+      } else if (conflictPolicy === "replace" && (await fileExists(finalPath))) {
         const backupPath = `${finalPath}.pocketdock-backup-${upload.id}`;
         await rename(finalPath, backupPath);
         try {
-          await rename(upload.tempPath, finalPath);
+          await moveFileAcrossVolumes(upload.tempPath, finalPath);
           await rm(backupPath, { force: true });
         } catch (error) {
           if (await fileExists(backupPath)) await rename(backupPath, finalPath);
           throw error;
         }
       } else {
-        try {
-          await rename(upload.tempPath, finalPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-          await copyFile(upload.tempPath, finalPath);
-          await rm(upload.tempPath, { force: true });
-        }
+        await moveFileAcrossVolumes(upload.tempPath, finalPath);
       }
 
+      if (upload.lastModified > 0) {
+        // Keep the date the photo or file had on the phone. Some network drives refuse this.
+        await utimes(finalPath, new Date(), new Date(upload.lastModified)).catch(() => undefined);
+      }
       upload.finalPath = finalPath;
       await rm(upload.metaPath, { force: true });
       this.uploads.delete(upload.id);
+      this.uploadSpeedEstimators.delete(upload.id);
       const record: TransferRecord = {
         ...this.toRecord(upload, "completed"),
         sha256,
@@ -2463,9 +2823,11 @@ export class TransferService {
       createdAt: upload.createdAt,
       paused: upload.paused,
       encrypted: upload.encrypted,
-      speedBytesPerSecond: upload.speedBytesPerSecond,
+      speedBytesPerSecond: upload.paused ? 0 : upload.speedBytesPerSecond,
       etaSeconds:
-        upload.speedBytesPerSecond > 0 ? Math.ceil(remaining / upload.speedBytesPerSecond) : null
+        !upload.paused && upload.speedBytesPerSecond > 0
+          ? Math.ceil(remaining / upload.speedBytesPerSecond)
+          : null
     };
   }
 

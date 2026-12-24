@@ -49,6 +49,7 @@ targets:
     platform: iOS
     sources:
       - PocketDockFileProvider
+      - path: Shared/RequestSigner.swift
     info:
       path: PocketDockFileProvider/Info.plist
     entitlements:
@@ -76,3 +77,28 @@ targets:
         MARKETING_VERSION: 4.0.1
         CURRENT_PROJECT_VERSION: 10
         SKIP_INSTALL: YES
+  # Logic tests only: the tested files are compiled in, so no app has to launch.
+  PocketDockTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - PocketDockTests
+      - path: PocketDock/SyncPlanner.swift
+      - path: PocketDock/TransferRetryPolicy.swift
+      - path: Shared/RequestSigner.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.docdamage.pocketdock.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  PocketDock:
+    build:
+      targets:
+        PocketDock: all
+  PocketDockTests:
+    build:
+      targets:
+        PocketDockTests: [test]
+    test:
+      targets:
+        - PocketDockTests

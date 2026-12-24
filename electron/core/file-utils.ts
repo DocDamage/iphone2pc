@@ -1,5 +1,5 @@
 import path from "node:path";
-import { access, lstat, mkdir, realpath, stat } from "node:fs/promises";
+import { access, copyFile, lstat, mkdir, realpath, rename, rm, stat } from "node:fs/promises";
 import type { ConflictPolicy } from "./types.js";
 
 const WINDOWS_RESERVED = /[<>:"/\\|?*\u0000-\u001F]/g;
@@ -142,6 +142,34 @@ export async function resolveDestinationPath(
 
 export async function getFileSize(filePath: string): Promise<number> {
   return (await stat(filePath)).size;
+}
+
+export async function moveFileAcrossVolumes(
+  sourcePath: string,
+  destinationPath: string,
+  ops: {
+    rename?: typeof rename;
+    copyFile?: typeof copyFile;
+    rm?: typeof rm;
+  } = {}
+): Promise<void> {
+  const renameFn = ops.rename ?? rename;
+  const copyFn = ops.copyFile ?? copyFile;
+  const rmFn = ops.rm ?? rm;
+  try {
+    await renameFn(sourcePath, destinationPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EXDEV") throw error;
+    const tempDestination = `${destinationPath}.pocketdock-copy-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+    try {
+      await copyFn(sourcePath, tempDestination);
+      await renameFn(tempDestination, destinationPath);
+    } catch (copyError) {
+      await rmFn(tempDestination, { force: true }).catch(() => undefined);
+      throw copyError;
+    }
+    await rmFn(sourcePath, { force: true });
+  }
 }
 
 export function contentDispositionFileName(fileName: string): string {

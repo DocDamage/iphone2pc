@@ -1,8 +1,12 @@
 (() => {
   "use strict";
 
+  const CHUNK_SIZE = 4 * 1024 * 1024;
   const id = new URLSearchParams(location.search).get("id") || "";
-  const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  const token = fragment.get("token") || "";
+  const rawKey = fragment.get("key") || "";
+  const browserCrypto = globalThis.crypto;
   const picker = document.getElementById("request-files");
   const send = document.getElementById("request-send");
   const queue = document.getElementById("request-queue");
@@ -12,6 +16,22 @@
   const error = document.getElementById("request-error");
   const toast = document.getElementById("toast");
   let requestInfo;
+  let importedKey;
+
+  function base64UrlBytes(value) {
+    const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized + "=".repeat((4 - normalized.length % 4) % 4);
+    return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0));
+  }
+
+  function secureRandomBytes(length) {
+    const bytes = new Uint8Array(length);
+    if (browserCrypto?.getRandomValues) {
+      browserCrypto.getRandomValues(bytes);
+      return bytes;
+    }
+    throw new Error("This browser cannot generate secure encryption nonces.");
+  }
 
   function formatBytes(bytes) {
     const units = ["B", "KB", "MB", "GB"];
@@ -27,6 +47,66 @@
       toast.classList.remove("show");
       setTimeout(() => { toast.hidden = true; }, 220);
     }, 4_500);
+  }
+
+  async function encryptionKey() {
+    if (!importedKey) {
+      const raw = base64UrlBytes(rawKey);
+      if (browserCrypto?.subtle) {
+        try {
+          importedKey = {
+            mode: "webcrypto",
+            value: await browserCrypto.subtle.importKey(
+              "raw",
+              raw,
+              "AES-GCM",
+              false,
+              ["encrypt"]
+            )
+          };
+        } catch {
+          // iOS does not expose Web Crypto to ordinary HTTP LAN origins.
+        }
+      }
+      if (!importedKey && globalThis.PocketDockCrypto?.encrypt) {
+        importedKey = { mode: "portable", value: raw };
+      }
+      if (!importedKey) {
+        throw new Error("PocketDock encryption could not start in this browser.");
+      }
+    }
+    return importedKey;
+  }
+
+  async function encryptChunk(offset, plaintext) {
+    const iv = secureRandomBytes(12);
+    const aad = new TextEncoder().encode(`file-request:${id}:${offset}:${plaintext.length}`);
+    const key = await encryptionKey();
+    const ciphertext = key.mode === "webcrypto"
+      ? new Uint8Array(
+          await browserCrypto.subtle.encrypt(
+            { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+            key.value,
+            plaintext
+          )
+        )
+      : globalThis.PocketDockCrypto.encrypt(key.value, iv, aad, plaintext);
+    const header = new Uint8Array(16);
+    new DataView(header.buffer).setUint32(0, plaintext.length, false);
+    header.set(iv, 4);
+    return [header, ciphertext];
+  }
+
+  async function encryptFile(file, onProgress) {
+    const parts = [];
+    for (let offset = 0; offset < file.size; offset += CHUNK_SIZE) {
+      const slice = file.slice(offset, Math.min(file.size, offset + CHUNK_SIZE));
+      const plaintext = new Uint8Array(await slice.arrayBuffer());
+      const frame = await encryptChunk(offset, plaintext);
+      parts.push(...frame);
+      if (onProgress) onProgress(Math.min(100, Math.round(((offset + plaintext.length) / file.size) * 100)));
+    }
+    return new Blob(parts, { type: "application/octet-stream" });
   }
 
   async function authenticatedFetch(route, options = {}) {
@@ -72,20 +152,28 @@
     try {
       for (let index = 0; index < selected.length; index += 1) {
         const file = selected[index];
+        if (!file.size) throw new Error(`${file.name} is empty.`);
+        send.textContent = `Encrypting ${index + 1} of ${selected.length}…`;
+        const encryptedBody = await encryptFile(file, (percent) => {
+          send.textContent = `Encrypting ${index + 1} of ${selected.length} (${percent}%)…`;
+        });
         send.textContent = `Sending ${index + 1} of ${selected.length}…`;
         const response = await authenticatedFetch(`/api/file-requests/${id}/files`, {
           method: "POST",
           headers: {
-            "Content-Type": file.type || "application/octet-stream",
-            "X-PocketDock-File-Name": encodeURIComponent(file.name)
+            "Content-Type": "application/octet-stream",
+            "X-PocketDock-Encrypted": "chunked-aes-256-gcm",
+            "X-PocketDock-File-Name": encodeURIComponent(file.name),
+            "X-PocketDock-File-Mime": file.type || "application/octet-stream",
+            "X-PocketDock-Plain-Size": String(file.size)
           },
-          body: file
+          body: encryptedBody
         });
         const result = await response.json();
         showToast(
           result.pendingApproval
-            ? `${file.name} is waiting for approval`
-            : `${file.name} arrived safely`
+            ? `${file.name} encrypted & waiting for approval`
+            : `${file.name} encrypted & arrived safely`
         );
       }
       picker.value = "";
@@ -101,7 +189,7 @@
   }
 
   async function boot() {
-    if (!id || !token) {
+    if (!id || !token || !rawKey) {
       title.textContent = "Request unavailable";
       error.textContent = "This file request link is incomplete.";
       return;
@@ -111,8 +199,8 @@
       requestInfo = await response.json();
       title.textContent = requestInfo.name;
       detail.textContent = requestInfo.requiresApproval
-        ? "Files travel directly to the requesting PC and are held for approval."
-        : "Files travel directly to the requesting PC without cloud storage.";
+        ? "Files are AES-256-GCM encrypted before leaving this device and held for PC approval."
+        : "Files are AES-256-GCM encrypted before leaving this device and travel directly to the PC.";
       limits.textContent =
         `${requestInfo.remainingFiles} files remaining · ${formatBytes(requestInfo.maxFileSize)} each`;
     } catch (caught) {

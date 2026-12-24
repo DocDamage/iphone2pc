@@ -1,4 +1,5 @@
 import Social
+import UIKit
 import UniformTypeIdentifiers
 
 final class ShareViewController: SLComposeServiceViewController {
@@ -8,9 +9,9 @@ final class ShareViewController: SLComposeServiceViewController {
         let group = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: "group.com.docdamage.pocketdock"
         )
-        let providers = extensionContext?.inputItems
+        let providers = (extensionContext?.inputItems ?? [])
             .compactMap { $0 as? NSExtensionItem }
-            .flatMap(\.attachments) ?? []
+            .flatMap { $0.attachments ?? [] }
 
         Task {
             var paths: [String] = []
@@ -22,7 +23,7 @@ final class ShareViewController: SLComposeServiceViewController {
                 }
             }
             for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
-                if let url = try? await provider.loadItem(forTypeIdentifier: UTType.item.identifier) as? URL,
+                if let url = await loadFileURL(from: provider),
                    let group {
                     let destination = group.appendingPathComponent(
                         "\(UUID().uuidString)-\(url.lastPathComponent)"
@@ -35,6 +36,14 @@ final class ShareViewController: SLComposeServiceViewController {
             UserDefaults(suiteName: "group.com.docdamage.pocketdock")?
                 .set(paths, forKey: "pendingSharePaths")
             extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
+        }
+    }
+
+    private func loadFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.item.identifier) { @Sendable item, _ in
+                continuation.resume(returning: item as? URL)
+            }
         }
     }
 

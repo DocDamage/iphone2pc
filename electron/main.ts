@@ -16,6 +16,7 @@ import {
   Notification,
   powerMonitor,
   protocol,
+  safeStorage,
   shell,
   Tray,
   type IpcMainInvokeEvent,
@@ -43,6 +44,8 @@ import { WatchFolderService } from "./core/watch-folder-service.js";
 import { BackupService } from "./core/backup-service.js";
 import { isTrustedRendererUrl } from "./core/renderer-security.js";
 import { sha256File } from "./core/crypto-utils.js";
+import { removeUnusedFolderArchives, zipFolder } from "./core/folder-share.js";
+import type { SecretProtector } from "./core/secret-protector.js";
 import type {
   AppSettings,
   AppSnapshot,
@@ -213,7 +216,10 @@ async function getSnapshot(): Promise<AppSnapshot> {
   };
 }
 
-async function getBackgroundServiceStatus(): Promise<BackgroundServiceStatus> {
+let cachedBackgroundServiceStatus: { value: BackgroundServiceStatus; expiresAt: number } | null = null;
+let musicRefreshTimer: NodeJS.Timeout | null = null;
+
+async function getBackgroundServiceStatus(forceRefresh = false): Promise<BackgroundServiceStatus> {
   if (process.platform !== "win32") {
     return {
       supported: false,
@@ -222,13 +228,18 @@ async function getBackgroundServiceStatus(): Promise<BackgroundServiceStatus> {
       detail: "The background agent is available in the Windows build."
     };
   }
+  const now = Date.now();
+  if (!forceRefresh && cachedBackgroundServiceStatus && cachedBackgroundServiceStatus.expiresAt > now) {
+    return cachedBackgroundServiceStatus.value;
+  }
+  let status: BackgroundServiceStatus;
   try {
     const { stdout } = await execFileAsync(
       "schtasks.exe",
       ["/Query", "/TN", "PocketDock Background Service", "/FO", "LIST"],
       { windowsHide: true, timeout: 10_000 }
     );
-    return {
+    status = {
       supported: true,
       installed: true,
       active: /Running|Ready/i.test(stdout),
@@ -237,13 +248,15 @@ async function getBackgroundServiceStatus(): Promise<BackgroundServiceStatus> {
         : "The Windows background agent starts automatically at sign-in."
     };
   } catch {
-    return {
+    status = {
       supported: true,
       installed: false,
       active: false,
       detail: "The Windows background agent is not installed."
     };
   }
+  cachedBackgroundServiceStatus = { value: status, expiresAt: now + 60_000 };
+  return status;
 }
 
 async function setBackgroundService(enabled: boolean): Promise<void> {
@@ -267,6 +280,7 @@ async function setBackgroundService(enabled: boolean): Promise<void> {
     { windowsHide: true, timeout: 120_000 }
   );
   await store.updateSettings({ backgroundServiceEnabled: enabled });
+  cachedBackgroundServiceStatus = null;
 }
 
 function configureClipboardWatcher(): void {
@@ -285,9 +299,69 @@ function configureClipboardWatcher(): void {
   clipboardWatcher.unref();
 }
 
+function buildEventDelta(event: TransferEvent): TransferEvent {
+  if (event.type === "upload-started" || event.type === "upload-progress") {
+    return event;
+  }
+  if (event.type === "upload-completed" || event.type === "upload-failed" || event.type === "upload-cancelled") {
+    const latestRecord = store.getHistory(1)[0];
+    return {
+      ...event,
+      patch: {
+        activeTransfers: transferService.getActiveTransfers(),
+        fileRequests: transferService.getFileRequests(),
+        fileRequestUploads: store.getFileRequestUploads()
+      },
+      upsertHistoryRecord: latestRecord
+    };
+  }
+  if (event.type === "clipboard-updated") {
+    return { ...event, patch: { clipboardEntries: store.getClipboardEntries() } };
+  }
+  if (event.type === "usb-updated") {
+    return { ...event, patch: { usbDevices: usbDeviceMonitor.getDevices() } };
+  }
+  if (event.type === "music-updated") {
+    return {
+      ...event,
+      patch: {
+        musicLibrary: musicLibraryService.getItems(),
+        phoneMusicLibraries: store.getPhoneMusicLibraries()
+      }
+    };
+  }
+  if (event.type === "connection-updated") {
+    const settings = store.getSettings();
+    return {
+      ...event,
+      patch: {
+        connection: transferService.getConnectionInfo(),
+        trustedDevices: store.getTrustedDevices().map((device) => ({
+          ...device,
+          tokenHash: ""
+        })),
+        remoteStatus: remoteBridge.getStatus(settings.remoteRelayUrl)
+      }
+    };
+  }
+  if (event.type === "share-updated") {
+    return {
+      ...event,
+      patch: {
+        sharedFiles: transferService.getSharedFiles(),
+        privateShareLinks: transferService.getPrivateShareLinks(),
+        fileRequests: transferService.getFileRequests(),
+        fileRequestUploads: store.getFileRequestUploads()
+      }
+    };
+  }
+  return event;
+}
+
 async function broadcast(event: TransferEvent): Promise<void> {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("pocketdock:event", event);
+    const enriched = buildEventDelta(event);
+    mainWindow.webContents.send("pocketdock:event", enriched);
     const active = transferService.getActiveTransfers();
     const total = active.reduce((sum, item) => sum + item.size, 0);
     const received = active.reduce((sum, item) => sum + item.received, 0);
@@ -296,9 +370,13 @@ async function broadcast(event: TransferEvent): Promise<void> {
     });
   }
   if (event.type === "upload-completed" && musicLibraryService) {
-    // Incoming recovered audio is already committed when this event fires. Refresh now so
-    // it appears without making the user wait for the next filesystem poll.
-    void musicLibraryService.refresh();
+    // Debounce music rescans so a large batch does not trigger N concurrent filesystem scans.
+    if (musicRefreshTimer) clearTimeout(musicRefreshTimer);
+    musicRefreshTimer = setTimeout(() => {
+      musicRefreshTimer = null;
+      void musicLibraryService.refresh();
+    }, 500);
+    musicRefreshTimer.unref();
   }
   if (event.type === "upload-completed" && store.getSettings().showNotifications) {
     const payload = event.payload as { fileName?: string; direction?: string } | undefined;
@@ -413,11 +491,39 @@ async function handleShareArguments(argv: string[]): Promise<void> {
   const candidate = shareIndex >= 0 ? argv[shareIndex + 1] : undefined;
   if (!candidate) return;
   try {
-    const info = await import("node:fs/promises").then((module) => module.stat(candidate));
-    if (info.isFile()) await transferService.registerSharedFiles([candidate]);
-  } catch {
-    // Explorer can pass a stale path; the UI remains usable.
+    await transferService.registerSharedFiles(await shareablePaths([candidate]));
+  } catch (error) {
+    // Explorer gives no feedback of its own, so a silent failure would look like success.
+    new Notification({
+      title: "Could not share with your iPhone",
+      body: error instanceof Error ? error.message : "That item is no longer available.",
+      icon: iconPath()
+    }).show();
   }
+}
+
+function folderSharesDirectory(): string {
+  return path.join(app.getPath("userData"), "folder-shares");
+}
+
+/** Phones can only download files, so folders are offered as ZIP archives. */
+async function shareablePaths(paths: string[]): Promise<string[]> {
+  const result: string[] = [];
+  for (const candidate of paths) {
+    const info = await stat(candidate);
+    result.push(
+      info.isDirectory() ? await zipFolder(candidate, folderSharesDirectory()) : candidate
+    );
+  }
+  return result;
+}
+
+function createSecretProtector(): SecretProtector | null {
+  if (!safeStorage.isEncryptionAvailable()) return null;
+  return {
+    encrypt: (plaintext) => safeStorage.encryptString(plaintext).toString("base64"),
+    decrypt: (ciphertext) => safeStorage.decryptString(Buffer.from(ciphertext, "base64"))
+  };
 }
 
 function startNetworkWatcher(): void {
@@ -426,6 +532,7 @@ function startNetworkWatcher(): void {
     const current = transferService.getConnectionInfo().addresses.join("|");
     if (current !== previous) {
       previous = current;
+      transferService.refreshAdvertisement();
       void broadcast({ type: "connection-updated" });
     }
   }, 3_000);
@@ -647,7 +754,11 @@ function registerIpc(): void {
     "pocketdock:share-dropped-files",
     async (_event, paths: string[], expiresMinutes = 0) => {
     if (!paths.length) throw new Error("No readable files were dropped.");
-    await transferService.registerSharedFiles(paths, expiresMinutes, "manual");
+    await transferService.registerSharedFiles(
+      await shareablePaths(paths),
+      expiresMinutes,
+      "manual"
+    );
     return getSnapshot();
     }
   );
@@ -1154,6 +1265,15 @@ function registerIpc(): void {
     await backupService.create("manual");
     return getSnapshot();
   });
+  ipcMain.handle("pocketdock:choose-backup-directory", async () => {
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: "Choose where new restore points are saved",
+      properties: ["openDirectory", "createDirectory"]
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    await store.updateSettings({ backupDirectory: result.filePaths[0] });
+    return getSnapshot();
+  });
   ipcMain.handle("pocketdock:restore-backup-snapshot", async (_event, id: string) => {
     const restoredDirectory = await backupService.restore(id);
     const failure = await shell.openPath(restoredDirectory);
@@ -1310,6 +1430,23 @@ function registerIpc(): void {
     await vaultService.removeItem(id);
     return getSnapshot();
   });
+  ipcMain.handle("pocketdock:back-up-vault", async () => {
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: "Choose where to save the encrypted vault backup",
+      properties: ["openDirectory", "createDirectory"]
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    return vaultService.exportBackup(result.filePaths[0]);
+  });
+  ipcMain.handle("pocketdock:restore-vault-backup", async (_event, passphrase?: string) => {
+    const result = await dialog.showOpenDialog(mainWindow!, {
+      title: "Choose a PocketDock Vault Backup folder",
+      properties: ["openDirectory"]
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const restored = await vaultService.importBackup(result.filePaths[0], passphrase);
+    return { snapshot: await getSnapshot(), restored };
+  });
   ipcMain.handle("pocketdock:get-media-preview", (_event, transferId: string) => {
     const transfer = store.getHistory().find((entry) => entry.id === transferId);
     return transfer ? mediaService.preview(transfer) : null;
@@ -1385,7 +1522,7 @@ app.on("second-instance", (_event, argv) => {
 
 initializationPromise = app.whenReady().then(async () => {
   const userDataDirectory = app.getPath("userData");
-  store = new StateStore(userDataDirectory);
+  store = new StateStore(userDataDirectory, createSecretProtector());
   await store.load();
   if (process.env.POCKETDOCK_CAPTURE_PATH) await store.setOnboardingComplete();
   applySystemSettings(store.getSettings());
@@ -1401,12 +1538,18 @@ initializationPromise = app.whenReady().then(async () => {
   backupService = new BackupService(
     store,
     userDataDirectory,
-    () => productivityService.backupAllowed()
+    () =>
+      productivityService.backupAllowed() &&
+      !(store.getSettings().pauseBackupOnBattery && powerMonitor.isOnBatteryPower())
   );
   syncService = new SyncService(store);
   vaultService = new VaultService(store, path.join(userDataDirectory, "vault"));
   mediaService = new MediaService();
   transferService.setEventHandler((event) => void broadcast(event));
+  await removeUnusedFolderArchives(
+    folderSharesDirectory(),
+    store.getSharedFiles().map((file) => file.path)
+  );
   await transferService.start();
   usbDeviceMonitor = new UsbDeviceMonitor(
     async () => {
@@ -1493,9 +1636,10 @@ initializationPromise = app.whenReady().then(async () => {
       return port ? `http://127.0.0.1:${port}/` : null;
     },
     () => store.getRemoteIdentity(),
-    () => store.getTransferSecret(),
+    () => store.getPairingSecret(),
     () => transferService.getConnectionInfo().pin,
-    () => void broadcast({ type: "connection-updated" })
+    () => void broadcast({ type: "connection-updated" }),
+    (deviceId) => (deviceId ? store.getDeviceTransferKey(deviceId) : store.getPairingSecret())
   );
   diagnosticService = new DiagnosticService(
     store,

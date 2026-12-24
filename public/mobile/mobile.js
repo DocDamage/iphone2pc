@@ -124,6 +124,7 @@
     integrityRequired: true,
     wakeLock: null,
     importedKey: null,
+    clockOffset: 0,
     selectedTab: sessionStorage.getItem(TAB_KEY) || "send"
   };
 
@@ -346,11 +347,56 @@
         );
   }
 
+  function hex(bytes) {
+    return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  // A token alone can be read off the local network, so each request also proves
+  // that this browser holds the device key. Must match electron/core/request-signing.ts.
+  function signRequest(route, options, headers) {
+    const { sha256, hmacSha256 } = globalThis.PocketDockCrypto;
+    const encoder = new TextEncoder();
+    const url = new URL(route, location.href);
+    const timestamp = String(Date.now() + state.clockOffset);
+    const nonce = bytesToBase64Url(secureRandomBytes(16));
+    // Binary bodies already carry their own AES-GCM authentication tag.
+    const contentHash = options.body && typeof options.body !== "string"
+      ? "sealed"
+      : hex(sha256(encoder.encode(options.body || "")));
+    const signingKey = hmacSha256(
+      base64UrlToBytes(state.transferKey),
+      encoder.encode("PocketDock request signing v1")
+    );
+    const message = [
+      (options.method || "GET").toUpperCase(),
+      url.pathname + url.search,
+      timestamp,
+      nonce,
+      contentHash
+    ].join("\n");
+    headers.set("X-PocketDock-Timestamp", timestamp);
+    headers.set("X-PocketDock-Nonce", nonce);
+    headers.set("X-PocketDock-Content-SHA256", contentHash);
+    headers.set("X-PocketDock-Signature", hex(hmacSha256(signingKey, encoder.encode(message))));
+  }
+
+  async function signedFetch(route, options, headers) {
+    const signs = Boolean(state.transferKey) && (Boolean(state.token) || route === "/api/reconnect");
+    if (signs) signRequest(route, options, headers);
+    const response = await fetch(route, { ...options, headers });
+    if (!signs || response.status !== 401) return response;
+    const problem = await response.clone().json().catch(() => null);
+    if (problem?.code !== "CLOCK_SKEW" || !Number.isFinite(problem.serverTime)) return response;
+    state.clockOffset = problem.serverTime - Date.now();
+    signRequest(route, options, headers);
+    return fetch(route, { ...options, headers });
+  }
+
   async function api(route, options = {}) {
     const headers = new Headers(options.headers || {});
     if (state.token) headers.set("Authorization", `Bearer ${state.token}`);
     if (options.body && typeof options.body === "string") headers.set("Content-Type", "application/json");
-    const response = await fetch(route, { ...options, headers });
+    const response = await signedFetch(route, options, headers);
     let data = null;
     if ((response.headers.get("content-type") || "").includes("application/json")) {
       data = await response.json();
@@ -404,6 +450,19 @@
           platform: browserPlatform()
         })
       });
+      if (result.encryptedTransferKey && result.deviceId) {
+        const unwrappedBytes = await decryptChunk(
+          `device-key:${result.deviceId}`,
+          0,
+          result.encryptedTransferKey.plainLength,
+          result.encryptedTransferKey.iv,
+          base64UrlToBytes(result.encryptedTransferKey.payload)
+        );
+        const deviceTransferKey = new TextDecoder().decode(unwrappedBytes);
+        state.transferKey = deviceTransferKey;
+        state.importedKey = null;
+        localStorage.setItem(TRANSFER_KEY, deviceTransferKey);
+      }
       saveSession(result);
       setConnected(true);
       history.replaceState({}, "", location.pathname);
@@ -714,7 +773,8 @@
               item.hasher = await hashPrefix(item.file, item.offset);
               item.hashedOffset = item.offset;
               sent = true;
-            } else if ([429, 500].includes(error.status) && attempts < 4) {
+            } else if ([undefined, 429, 500].includes(error.status) && attempts < 4) {
+              // No status means the Wi-Fi connection dropped before the PC answered.
               await new Promise((resolve) => setTimeout(resolve, attempts * 700));
               const status = await api(`/api/uploads/${item.remoteId}`).catch(() => null);
               if (status) {
@@ -735,9 +795,15 @@
         item.status = "verifying";
         renderQueue();
         const sha256 = item.hasher.digestHex();
-        const result = await api(`/api/uploads/${item.remoteId}/complete`, {
+        const complete = () => api(`/api/uploads/${item.remoteId}/complete`, {
           method: "POST",
           body: JSON.stringify({ sha256 })
+        });
+        // Safe to repeat: the PC answers a repeated request with the first result.
+        const result = await complete().catch(async (error) => {
+          if (error.status !== undefined) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 1_500));
+          return complete();
         });
         item.offset = item.file.size;
         item.status = "completed";
@@ -797,7 +863,7 @@
   async function authenticatedFetch(route, options = {}) {
     const headers = new Headers(options.headers || {});
     headers.set("Authorization", `Bearer ${state.token}`);
-    const response = await fetch(route, { ...options, headers });
+    const response = await signedFetch(route, options, headers);
     if (!response.ok) {
       let message = `Request failed (${response.status})`;
       try {

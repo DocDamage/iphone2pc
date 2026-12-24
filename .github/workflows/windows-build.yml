@@ -43,3 +43,47 @@ jobs:
 
       - name: Audit build toolchain
         run: npm run verify:build-tools
+
+  verify-ios-simulator:
+    runs-on: macos-15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build iOS app for simulator (unsigned)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project PocketDock.xcodeproj \
+            -scheme PocketDock \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -IDEBuildingContinueBuildingAfterErrors=YES \
+            build
+
+      # Runs even if the app build fails, so one run reports both results.
+      - name: Run iOS unit tests
+        if: ${{ !cancelled() }}
+        working-directory: ios
+        run: |
+          DEVICE_ID=$(xcrun simctl list devices available --json | python3 -c 'import json,sys; print(next(d["udid"] for k, v in json.load(sys.stdin)["devices"].items() if "iOS" in k for d in v if d["name"].startswith("iPhone")))')
+          xcodebuild \
+            -project PocketDock.xcodeproj \
+            -scheme PocketDockTests \
+            -destination "id=$DEVICE_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            test

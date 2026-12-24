@@ -14,6 +14,8 @@ actor PocketDockClient {
     private let session: URLSession
     private let relay: RelayTransport?
     private let chunkSize = 4 * 1024 * 1024
+    /// Milliseconds to add to this device's clock to match the PC.
+    private var clockOffset: Double = 0
 
     init(connection: SavedConnection) {
         self.connection = connection
@@ -23,7 +25,13 @@ actor PocketDockClient {
         configuration.timeoutIntervalForResource = 24 * 60 * 60
         session = URLSession(configuration: configuration)
         relay = connection.relayURL.map {
-            RelayTransport(url: $0, keyData: connection.transferKey)
+            RelayTransport(
+                url: $0,
+                keyData: connection.transferKey,
+                deviceId: connection.token != nil || connection.refreshToken != nil
+                    ? connection.deviceId.uuidString.lowercased()
+                    : nil
+            )
         }
     }
 
@@ -39,9 +47,10 @@ actor PocketDockClient {
         guard status.requiresPairing else {
             throw PocketDockError.server("This is not a compatible PocketDock connection.")
         }
+        let deviceName = await UIDevice.current.name
         let body: [String: Any] = [
             "pin": digits,
-            "deviceName": UIDevice.current.name,
+            "deviceName": deviceName,
             "deviceId": connection.deviceId.uuidString,
             "platform": "ios"
         ]
@@ -51,6 +60,25 @@ actor PocketDockClient {
             body: body,
             authenticated: false
         )
+        if let wrapped = response.encryptedTransferKey,
+           let ciphertext = Data(base64URLEncoded: wrapped.payload) {
+            let resolvedDeviceId = (response.deviceId ?? connection.deviceId).uuidString.lowercased()
+            let unwrapped = try CryptoBox.open(
+                ciphertext,
+                keyData: connection.transferKey,
+                identifier: "device-key:\(resolvedDeviceId)",
+                offset: 0,
+                plainLength: wrapped.plainLength,
+                iv: wrapped.iv
+            )
+            guard let keyText = String(data: unwrapped, encoding: .utf8),
+                  let deviceKey = Data(base64URLEncoded: keyText),
+                  deviceKey.count == 32
+            else {
+                throw PocketDockError.integrityFailure
+            }
+            connection.transferKey = deviceKey
+        }
         connection.token = response.token
         connection.refreshToken = response.refreshToken
         connection.pcName = response.pcName
@@ -81,6 +109,30 @@ actor PocketDockClient {
         relativePath: String? = nil,
         progress: @escaping @Sendable (Double, Double) -> Void
     ) async throws {
+        do {
+            try await uploadOnce(
+                fileURL: fileURL,
+                syncProfileId: syncProfileId,
+                relativePath: relativePath,
+                progress: progress
+            )
+        } catch let error as PocketDockRequestError where error.code == "HASH_MISMATCH" {
+            // The PC discarded the damaged copy, so one fresh attempt can succeed.
+            try await uploadOnce(
+                fileURL: fileURL,
+                syncProfileId: syncProfileId,
+                relativePath: relativePath,
+                progress: progress
+            )
+        }
+    }
+
+    private func uploadOnce(
+        fileURL: URL,
+        syncProfileId: UUID?,
+        relativePath: String?,
+        progress: @escaping @Sendable (Double, Double) -> Void
+    ) async throws {
         let scoped = fileURL.startAccessingSecurityScopedResource()
         defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
         let values = try fileURL.resourceValues(
@@ -101,11 +153,17 @@ actor PocketDockClient {
         if let syncProfileId {
             startBody["syncProfileId"] = syncProfileId.uuidString.lowercased()
         }
-        let start: UploadStartResponse = try await jsonRequest(
-            path: "/api/uploads",
-            method: "POST",
-            body: startBody
-        )
+        let startPayload = try JSONSerialization.data(withJSONObject: startBody)
+        let start = try await retrying(attempts: TransferRetryPolicy.chunkAttempts) {
+            let result = try await self.perform(
+                path: "/api/uploads",
+                method: "POST",
+                headers: ["Content-Type": "application/json"],
+                body: startPayload
+            )
+            return try JSONDecoder().decode(UploadStartResponse.self, from: result.data)
+        }
+        let uploadPath = "/api/uploads/\(start.id.uuidString.lowercased())"
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
         var hasher = SHA256()
@@ -138,29 +196,97 @@ actor PocketDockClient {
                 "X-PocketDock-IV": encrypted.iv,
                 "X-PocketDock-Plain-Length": String(plaintext.count)
             ]
-            let result = try await perform(
-                path: "/api/uploads/\(start.id.uuidString.lowercased())?offset=\(offset)",
-                method: "PUT",
+            let end = offset + Int64(plaintext.count)
+            try await sendChunk(
+                uploadPath: uploadPath,
+                offset: offset,
+                end: end,
                 headers: headers,
-                body: encrypted.payload,
-                useBackgroundTransfer: connection.relayURL == nil
+                payload: encrypted.payload
             )
-            let response = try JSONDecoder().decode(UploadChunkResponse.self, from: result.data)
-            guard response.offset == offset + Int64(plaintext.count) else {
-                throw PocketDockError.server("The PC returned an unexpected resume offset.")
-            }
             hasher.update(data: plaintext)
-            offset = response.offset
+            offset = end
             let elapsed = max(0.001, Date().timeIntervalSince(began))
             progress(Double(offset) / Double(max(1, size)), Double(offset) / elapsed)
         }
 
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        let _: [String: JSONValue] = try await jsonRequest(
-            path: "/api/uploads/\(start.id.uuidString.lowercased())/complete",
-            method: "POST",
-            body: ["sha256": digest]
-        )
+        let completion = try JSONSerialization.data(withJSONObject: ["sha256": digest])
+        // Safe to repeat: the PC answers a repeated request with the first result.
+        try await retrying(attempts: TransferRetryPolicy.completionAttempts) {
+            _ = try await self.perform(
+                path: "\(uploadPath)/complete",
+                method: "POST",
+                headers: ["Content-Type": "application/json"],
+                body: completion
+            )
+        }
+    }
+
+    private func sendChunk(
+        uploadPath: String,
+        offset: Int64,
+        end: Int64,
+        headers: [String: String],
+        payload: Data
+    ) async throws {
+        struct UploadPosition: Decodable { let offset: Int64 }
+        var attempt = 1
+        while true {
+            do {
+                let result = try await perform(
+                    path: "\(uploadPath)?offset=\(offset)",
+                    method: "PUT",
+                    headers: headers,
+                    body: payload,
+                    useBackgroundTransfer: connection.relayURL == nil
+                )
+                let response = try JSONDecoder().decode(UploadChunkResponse.self, from: result.data)
+                guard response.offset == end else {
+                    throw PocketDockError.server("The PC returned an unexpected resume offset.")
+                }
+                return
+            } catch let error as PocketDockRequestError {
+                guard let delay = TransferRetryPolicy.delay(
+                    afterAttempt: attempt,
+                    of: TransferRetryPolicy.chunkAttempts,
+                    status: error.status,
+                    code: error.code
+                ) else { throw error }
+                try await Task.sleep(for: .seconds(delay))
+                attempt += 1
+                // The chunk may have been saved even though the answer was lost.
+                guard
+                    let result = try? await perform(path: uploadPath, method: "GET"),
+                    let position = try? JSONDecoder().decode(UploadPosition.self, from: result.data)
+                else { continue }
+                if position.offset == end { return }
+                guard position.offset == offset else {
+                    throw PocketDockError.server("The PC returned an unexpected resume offset.")
+                }
+            }
+        }
+    }
+
+    private func retrying<T: Sendable>(
+        attempts: Int,
+        _ operation: () async throws -> T
+    ) async throws -> T {
+        var attempt = 1
+        while true {
+            do {
+                return try await operation()
+            } catch let error as PocketDockRequestError {
+                guard let delay = TransferRetryPolicy.delay(
+                    afterAttempt: attempt,
+                    of: attempts,
+                    status: error.status,
+                    code: error.code
+                ) else { throw error }
+                try await Task.sleep(for: .seconds(delay))
+                attempt += 1
+            }
+        }
     }
 
     func sharedFiles() async throws -> [RemoteSharedFile] {
@@ -203,12 +329,12 @@ actor PocketDockClient {
     }
 
     func driveEntries(path: String) async throws -> [MobileDriveEntry] {
-        let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        let encoded = RequestSigner.queryValue(path)
         return try await jsonRequest(path: "/api/drive?path=\(encoded)")
     }
 
     func searchDrive(_ query: String) async throws -> [MobileDriveEntry] {
-        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        let encoded = RequestSigner.queryValue(query)
         return try await jsonRequest(path: "/api/drive/search?q=\(encoded)&limit=150")
     }
 
@@ -218,9 +344,7 @@ actor PocketDockClient {
         FileManager.default.createFile(atPath: destination.path, contents: nil)
         let output = try FileHandle(forWritingTo: destination)
         defer { try? output.close() }
-        let encoded = entry.relativePath.addingPercentEncoding(
-            withAllowedCharacters: .urlQueryAllowed
-        ) ?? entry.relativePath
+        let encoded = RequestSigner.queryValue(entry.relativePath)
         var offset: Int64 = 0
         while offset < entry.size {
             let length = min(Int64(chunkSize), entry.size - offset)
@@ -312,9 +436,7 @@ actor PocketDockClient {
         defer { try? output.close() }
         var hasher = SHA256()
         var offset: Int64 = 0
-        let encodedPath = entry.relativePath.addingPercentEncoding(
-            withAllowedCharacters: .urlQueryAllowed
-        ) ?? entry.relativePath
+        let encodedPath = RequestSigner.queryValue(entry.relativePath)
         while offset < entry.size {
             let length = min(Int64(chunkSize), entry.size - offset)
             let result = try await perform(
@@ -504,18 +626,72 @@ actor PocketDockClient {
         useBackgroundTransfer: Bool = false,
         backgroundDownload: Bool = false
     ) async throws -> ClientHTTPResult {
+        // Uploads handle their own retries, because they must check what already arrived.
+        try await retrying(attempts: backgroundDownload ? TransferRetryPolicy.chunkAttempts : 1) {
+            do {
+                return try await self.send(
+                    path: path,
+                    method: method,
+                    authenticated: authenticated,
+                    headers: headers,
+                    body: body,
+                    useBackgroundTransfer: useBackgroundTransfer,
+                    backgroundDownload: backgroundDownload
+                )
+            } catch let error as PocketDockRequestError {
+                guard error.code == "CLOCK_SKEW", let serverTime = error.serverTime else { throw error }
+                self.clockOffset = serverTime - Date().timeIntervalSince1970 * 1000
+                return try await self.send(
+                    path: path,
+                    method: method,
+                    authenticated: authenticated,
+                    headers: headers,
+                    body: body,
+                    useBackgroundTransfer: useBackgroundTransfer,
+                    backgroundDownload: backgroundDownload
+                )
+            }
+        }
+    }
+
+    private func send(
+        path: String,
+        method: String,
+        authenticated: Bool,
+        headers: [String: String],
+        body: Data?,
+        useBackgroundTransfer: Bool,
+        backgroundDownload: Bool
+    ) async throws -> ClientHTTPResult {
         var requestHeaders = headers
         if authenticated {
             guard let token = connection.token else { throw PocketDockError.notPaired }
             requestHeaders["Authorization"] = "Bearer \(token)"
         }
-        if let relay {
-            let response = try await relay.request(
+        func sign(_ target: String) {
+            guard authenticated || path == "/api/reconnect" else { return }
+            requestHeaders.merge(RequestSigner.headers(
                 method: method,
-                path: path,
-                headers: requestHeaders,
-                body: body
-            )
+                target: target,
+                body: body,
+                sealed: headers["Content-Type"] == "application/octet-stream",
+                deviceKey: connection.transferKey,
+                timestamp: RequestSigner.timestamp(clockOffset: clockOffset)
+            )) { _, new in new }
+        }
+        if let relay {
+            sign(path)
+            let response: RelayHTTPResponse
+            do {
+                response = try await relay.request(
+                    method: method,
+                    path: path,
+                    headers: requestHeaders,
+                    body: body
+                )
+            } catch let error as URLError where error.code != .cancelled {
+                throw PocketDockRequestError.unreachable(error.localizedDescription)
+            }
             try validate(status: response.status, data: response.body)
             return ClientHTTPResult(
                 data: response.body,
@@ -527,6 +703,7 @@ actor PocketDockClient {
         guard let url = URL(string: path, relativeTo: connection.baseURL) else {
             throw PocketDockError.invalidPairingLink
         }
+        sign(RequestSigner.target(of: url))
         var request = URLRequest(url: url)
         request.httpMethod = method
         for (name, value) in requestHeaders {
@@ -535,16 +712,24 @@ actor PocketDockClient {
         if useBackgroundTransfer && (body != nil || backgroundDownload) {
             let result: BackgroundHTTPResponse
             if backgroundDownload {
-                result = try await BackgroundTransferSession.shared.download(request: request)
+                do {
+                    result = try await BackgroundTransferSession.shared.download(request: request)
+                } catch let error as URLError {
+                    throw Self.connectionError(error)
+                }
             } else {
                 let temporary = FileManager.default.temporaryDirectory
                     .appendingPathComponent("PocketDock-\(UUID().uuidString).chunk")
                 try body?.write(to: temporary, options: .atomic)
                 defer { try? FileManager.default.removeItem(at: temporary) }
-                result = try await BackgroundTransferSession.shared.upload(
-                    request: request,
-                    fromFile: temporary
-                )
+                do {
+                    result = try await BackgroundTransferSession.shared.upload(
+                        request: request,
+                        fromFile: temporary
+                    )
+                } catch let error as URLError {
+                    throw Self.connectionError(error)
+                }
             }
             let data: Data
             if let fileURL = result.fileURL {
@@ -566,15 +751,7 @@ actor PocketDockClient {
         do {
             (data, response) = try await session.data(for: request)
         } catch let error as URLError {
-            switch error.code {
-            case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
-                 .notConnectedToInternet, .dataNotAllowed:
-                throw PocketDockError.server(
-                    "Couldn’t reach PocketDock on this network. Keep both devices on the same Wi-Fi, then use “Repair Windows access” on the PC."
-                )
-            default:
-                throw error
-            }
+            throw Self.connectionError(error)
         }
         guard let http = response as? HTTPURLResponse else {
             throw PocketDockError.server("PocketDock returned an invalid response.")
@@ -599,10 +776,21 @@ actor PocketDockClient {
 
     private func validate(status: Int, data: Data) throws {
         guard (200..<300).contains(status) else {
-            let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?[
-                "error"
-            ] as? String
-            throw PocketDockError.server(message ?? "PocketDock rejected the request.")
+            throw PocketDockRequestError.response(status: status, data: data)
+        }
+    }
+
+    private static func connectionError(_ error: URLError) -> Error {
+        switch error.code {
+        case .cancelled:
+            return error
+        case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+             .notConnectedToInternet, .dataNotAllowed:
+            return PocketDockRequestError.unreachable(
+                "Couldn’t reach PocketDock on this network. Keep both devices on the same Wi-Fi, then use “Repair Windows access” on the PC."
+            )
+        default:
+            return PocketDockRequestError.unreachable(error.localizedDescription)
         }
     }
 }

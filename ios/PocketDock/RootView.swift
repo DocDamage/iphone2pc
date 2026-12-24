@@ -52,6 +52,9 @@ struct RootView: View {
                     .presentationDetents([.medium, .large])
             }
         }
+        .sheet(item: $model.syncPreview) { preview in
+            SyncPreviewView(preview: preview)
+        }
         .onOpenURL { url in
             acceptPairingLink(url.absoluteString)
         }
@@ -314,11 +317,19 @@ struct RootView: View {
         }
     }
 
+    /// Lists on iOS need an optional selection; clearing it keeps the current tab.
+    private var sidebarSelection: Binding<PocketDockTab?> {
+        Binding(
+            get: { selectedTab },
+            set: { if let tab = $0 { selectedTab = tab } }
+        )
+    }
+
     @ViewBuilder
     private var dashboard: some View {
         if horizontalSizeClass == .regular {
             NavigationSplitView {
-                List(PocketDockTab.allCases, selection: $selectedTab) { tab in
+                List(PocketDockTab.allCases, id: \.self, selection: sidebarSelection) { tab in
                     Label(tab.title, systemImage: tab.symbol)
                         .tag(tab)
                 }
@@ -716,6 +727,12 @@ struct RootView: View {
                             Label("Choose Files Folder", systemImage: "folder")
                         }
                         Button {
+                            Task { await model.previewSync(profile) }
+                        } label: {
+                            Label("Preview Changes", systemImage: "list.bullet.rectangle")
+                        }
+                        .disabled(model.syncFolderNames[profile.id] == nil)
+                        Button {
                             Task { await model.runSync(profile) }
                         } label: {
                             Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
@@ -950,7 +967,7 @@ struct RootView: View {
                         .lineLimit(1)
                     Text(transfer.error ?? transferStatus(transfer))
                         .font(.caption)
-                        .foregroundStyle(transfer.error == nil ? .secondary : .red)
+                        .foregroundStyle(transfer.error == nil ? Color.secondary : Color.red)
                 }
                 Spacer()
                 if transfer.completed {

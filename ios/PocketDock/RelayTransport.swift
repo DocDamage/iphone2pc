@@ -39,6 +39,7 @@ private struct RelayKeyExchangeEnvelope: Codable, Sendable {
     let type: String
     let version: Int
     let publicKey: String
+    let deviceId: String?
 }
 
 actor RelayTransport {
@@ -49,6 +50,7 @@ actor RelayTransport {
 
     private let url: URL
     private let rootKeyData: Data
+    private let deviceId: String?
     private var task: URLSessionWebSocketTask?
     private var pending: [String: CheckedContinuation<RelayHTTPResponse, Error>] = [:]
     private var receiveTask: Task<Void, Never>?
@@ -56,9 +58,10 @@ actor RelayTransport {
     private var sessionKey: SymmetricKey?
     private var keyWaiters: [CheckedContinuation<SymmetricKey, Error>] = []
 
-    init(url: URL, keyData: Data) {
+    init(url: URL, keyData: Data, deviceId: String? = nil) {
         self.url = url
         rootKeyData = keyData
+        self.deviceId = deviceId
     }
 
     deinit {
@@ -74,7 +77,7 @@ actor RelayTransport {
     ) async throws -> RelayHTTPResponse {
         try connectIfNeeded()
         let key = try await forwardSecretKey()
-        guard let task else { throw PocketDockError.server("The relay is unavailable.") }
+        guard let task else { throw PocketDockRequestError.unreachable("The relay is unavailable.") }
         let id = UUID().uuidString.lowercased()
         let envelope = RelayRequestEnvelope(
             id: id,
@@ -118,12 +121,12 @@ actor RelayTransport {
         let continuations = pending.values
         pending.removeAll()
         for continuation in continuations {
-            continuation.resume(throwing: PocketDockError.server("The relay disconnected."))
+            continuation.resume(throwing: PocketDockRequestError.unreachable("The relay disconnected."))
         }
         let waiters = keyWaiters
         keyWaiters.removeAll()
         for waiter in waiters {
-            waiter.resume(throwing: PocketDockError.server("The secure relay session ended."))
+            waiter.resume(throwing: PocketDockRequestError.unreachable("The secure relay session ended."))
         }
     }
 
@@ -173,6 +176,9 @@ actor RelayTransport {
                 }
             } catch {
                 self.task = nil
+                // A new connection negotiates a new key; the old one would never be understood.
+                sessionKey = nil
+                ephemeralPrivateKey = nil
                 let continuations = pending.values
                 pending.removeAll()
                 for continuation in continuations {
@@ -190,7 +196,7 @@ actor RelayTransport {
 
     private func timeout(id: String) {
         if let continuation = pending.removeValue(forKey: id) {
-            continuation.resume(throwing: PocketDockError.server("The remote PC did not respond."))
+            continuation.resume(throwing: PocketDockRequestError.unreachable("The remote PC did not respond."))
         }
     }
 
@@ -208,14 +214,15 @@ actor RelayTransport {
     }
 
     private func publishKeyExchange() async throws {
-        guard let task else { throw PocketDockError.server("The relay is unavailable.") }
+        guard let task else { throw PocketDockRequestError.unreachable("The relay is unavailable.") }
         let privateKey = Curve25519.KeyAgreement.PrivateKey()
         ephemeralPrivateKey = privateKey
         sessionKey = nil
         let exchange = RelayKeyExchangeEnvelope(
             type: "key-exchange",
             version: 2,
-            publicKey: privateKey.publicKey.rawRepresentation.base64EncodedString()
+            publicKey: privateKey.publicKey.rawRepresentation.base64EncodedString(),
+            deviceId: deviceId
         )
         let encoded = try JSONEncoder().encode(exchange)
         guard let text = String(data: encoded, encoding: .utf8) else {

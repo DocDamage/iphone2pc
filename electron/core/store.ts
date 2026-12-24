@@ -4,6 +4,7 @@ import os from "node:os";
 import { access, copyFile, readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { ensureDirectory } from "./file-utils.js";
+import { isProtected, protect, unprotect, type SecretProtector } from "./secret-protector.js";
 import type {
   AppSettings,
   AutomationRule,
@@ -32,6 +33,9 @@ interface LegacyState {
 }
 
 const MAX_WATCH_FOLDER_FINGERPRINTS = 25_000;
+const MAX_UNPINNED_CLIPBOARD_ENTRIES = 100;
+const SCHEMA_VERSION = 8;
+const SECRET_KEYS = ["transferSecret", "pairingSecret", "remoteIdentity"];
 export const PHONE_MUSIC_LIBRARY_STALE_AFTER_MS = 24 * 60 * 60 * 1_000;
 
 function defaultDownloadsDirectory(): string {
@@ -90,6 +94,7 @@ export function defaultSettings(): AppSettings {
     backupRetentionDays: 30,
     backupWeeklyVersions: 8,
     backupMonthlyVersions: 12,
+    backupDirectory: "",
     remoteBrowseEnabled: false,
     remoteBrowseRoot: defaultDownloadsDirectory(),
     remoteApprovalRequired: true,
@@ -108,8 +113,7 @@ export function defaultDevicePermissions(): DevicePermissions {
     automaticBackup: false,
     remoteAccess: false,
     browseFiles: false,
-    fileProvider: false,
-    fileRequests: true
+    fileProvider: false
   };
 }
 
@@ -118,27 +122,32 @@ export class StateStore {
   private readonly legacyStatePath: string;
   private database: DatabaseSync | null = null;
 
-  constructor(private readonly baseDirectory: string) {
+  constructor(
+    private readonly baseDirectory: string,
+    /** Without one, secrets are stored as plain text, as in earlier versions. */
+    private readonly protector: SecretProtector | null = null
+  ) {
     this.databasePath = path.join(baseDirectory, "pocketdock.db");
     this.legacyStatePath = path.join(baseDirectory, "state.json");
   }
 
   async load(): Promise<void> {
     await ensureDirectory(this.baseDirectory);
-    try {
-      await access(this.databasePath);
-      const backupPath = path.join(this.baseDirectory, "pocketdock.pre-v2.5.db");
-      try {
-        await access(backupPath);
-      } catch {
-        await copyFile(this.databasePath, backupPath);
-      }
-    } catch {
-      // First launch has no database to back up.
-    }
+    const rollbackPath = path.join(this.baseDirectory, "pocketdock.pre-v2.5.db");
+    const existed = await access(this.databasePath).then(() => true, () => false);
     this.database = new DatabaseSync(this.databasePath);
+    const previousVersion = existed ? this.databaseSchemaVersion() : SCHEMA_VERSION;
+    if (previousVersion < SCHEMA_VERSION) {
+      const hasRollback = await access(rollbackPath).then(() => true, () => false);
+      if (!hasRollback) {
+        // Fold recent changes into the main file first, or the copy would miss them.
+        this.database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        await copyFile(this.databasePath, rollbackPath);
+      }
+    }
     this.database.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA secure_delete = ON;
       PRAGMA synchronous = FULL;
       PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS kv (
@@ -148,6 +157,9 @@ export class StateStore {
       CREATE TABLE IF NOT EXISTS transfers (
         id TEXT PRIMARY KEY,
         created_at TEXT NOT NULL,
+        sha256 TEXT,
+        size INTEGER,
+        status TEXT,
         data TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS transfers_created_at
@@ -161,6 +173,11 @@ export class StateStore {
         id TEXT PRIMARY KEY,
         last_seen_at TEXT NOT NULL,
         data TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS device_keys (
+        device_id TEXT PRIMARY KEY,
+        transfer_key TEXT NOT NULL,
+        created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS automation_rules (
         id TEXT PRIMARY KEY,
@@ -232,7 +249,6 @@ export class StateStore {
       );
       CREATE INDEX IF NOT EXISTS phone_music_libraries_received_at
         ON phone_music_libraries(received_at DESC);
-      PRAGMA user_version = 7;
     `);
 
     if (!this.getKv<AppSettings>("settings")) {
@@ -241,8 +257,124 @@ export class StateStore {
     if (!this.getKv<AppSettings>("settings")) {
       this.setKv("settings", defaultSettings());
     }
-    if (!this.getKv<string>("transferSecret")) {
-      this.setKv("transferSecret", crypto.randomBytes(32).toString("base64url"));
+    this.getTransferSecret();
+    this.getPairingSecret();
+
+    const database = this.requireDatabase();
+    const transferColumns = new Set(
+      (database.prepare("PRAGMA table_info(transfers)").all() as Array<{ name: string }>).map(
+        (column) => column.name
+      )
+    );
+    let backfilled = false;
+    if (!transferColumns.has("sha256")) {
+      database.exec("ALTER TABLE transfers ADD COLUMN sha256 TEXT");
+      backfilled = true;
+    }
+    if (!transferColumns.has("size")) {
+      database.exec("ALTER TABLE transfers ADD COLUMN size INTEGER");
+      backfilled = true;
+    }
+    if (!transferColumns.has("status")) {
+      database.exec("ALTER TABLE transfers ADD COLUMN status TEXT");
+      backfilled = true;
+    }
+    if (backfilled) {
+      database.exec(`
+        UPDATE transfers
+        SET sha256 = json_extract(data, '$.sha256'),
+            size = json_extract(data, '$.size'),
+            status = json_extract(data, '$.status')
+      `);
+    }
+    database.exec(`
+      CREATE INDEX IF NOT EXISTS transfers_hash_size
+        ON transfers(sha256, size)
+        WHERE status = 'completed'
+    `);
+    this.addClipboardRetentionColumns();
+    this.protectStoredSecrets(previousVersion < SCHEMA_VERSION ? rollbackPath : null);
+    database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    this.purgeExpiredClipboardEntries();
+  }
+
+  private addClipboardRetentionColumns(): void {
+    const database = this.requireDatabase();
+    const columns = new Set(
+      (database.prepare("PRAGMA table_info(clipboard_entries)").all() as Array<{ name: string }>)
+        .map((column) => column.name)
+    );
+    if (columns.has("pinned")) return;
+    // Retention has to be decided in SQL without reading the encrypted contents.
+    database.exec(`
+      ALTER TABLE clipboard_entries ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE clipboard_entries ADD COLUMN expires_at TEXT;
+      UPDATE clipboard_entries
+      SET pinned = COALESCE(json_extract(data, '$.pinned'), 0),
+          expires_at = json_extract(data, '$.expiresAt')
+      WHERE json_valid(data);
+    `);
+  }
+
+  /** Encrypts secrets written by earlier versions and erases their plain-text remains. */
+  private protectStoredSecrets(rollbackPath: string | null): void {
+    if (!this.protector) return;
+    const database = this.requireDatabase();
+    let changed = false;
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      for (const key of SECRET_KEYS) {
+        const value = this.getKv<unknown>(key);
+        if (value === null || (typeof value === "string" && isProtected(value))) continue;
+        this.setSecret(key, value);
+        changed = true;
+      }
+      for (const [table, idColumn, column] of [
+        ["device_keys", "device_id", "transfer_key"],
+        ["clipboard_entries", "id", "data"]
+      ] as const) {
+        const update = database.prepare(`UPDATE ${table} SET ${column} = ? WHERE ${idColumn} = ?`);
+        const rows = database
+          .prepare(`SELECT ${idColumn} AS id, ${column} AS value FROM ${table}`)
+          .all() as Array<{ id: string; value: string }>;
+        for (const row of rows) {
+          if (isProtected(row.value)) continue;
+          update.run(protect(this.protector, row.value), row.id);
+          changed = true;
+        }
+      }
+      database.exec("COMMIT");
+    } catch (error) {
+      database.exec("ROLLBACK");
+      throw error;
+    }
+    if (changed) database.exec("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+    if (rollbackPath) this.eraseRollbackSecrets(rollbackPath);
+  }
+
+  /** The pre-upgrade copy keeps history and settings, but not usable keys or clipboard text. */
+  private eraseRollbackSecrets(rollbackPath: string): void {
+    let rollback: DatabaseSync | null = null;
+    try {
+      rollback = new DatabaseSync(rollbackPath);
+      const tables = new Set(
+        (rollback.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{
+          name: string;
+        }>).map((table) => table.name)
+      );
+      rollback.exec("PRAGMA secure_delete = ON");
+      for (const table of ["device_keys", "clipboard_entries"]) {
+        if (tables.has(table)) rollback.exec(`DELETE FROM ${table}`);
+      }
+      if (tables.has("kv")) {
+        const remove = rollback.prepare("DELETE FROM kv WHERE key = ?");
+        for (const key of SECRET_KEYS) remove.run(key);
+      }
+      rollback.exec("VACUUM");
+    } catch {
+      // The copy is only a convenience; an unreadable one must not block startup.
+    } finally {
+      rollback?.close();
     }
   }
 
@@ -296,6 +428,7 @@ export class StateStore {
     next.remoteBrowseRoot = String(
       next.remoteBrowseRoot || next.destinationDirectory
     ).slice(0, 4_096);
+    next.backupDirectory = String(next.backupDirectory || "").slice(0, 4_096);
     next.customMusicDirectories = [
       ...new Set(
         (Array.isArray(next.customMusicDirectories) ? next.customMusicDirectories : [])
@@ -312,35 +445,101 @@ export class StateStore {
   }
 
   getTransferSecret(): string {
-    const existing = this.getKv<string>("transferSecret");
+    const existing = this.getSecret<string>("transferSecret");
     if (existing) return existing;
     const created = crypto.randomBytes(32).toString("base64url");
-    this.setKv("transferSecret", created);
+    this.setSecret("transferSecret", created);
     return created;
   }
 
   rotateTransferSecret(): string {
     const created = crypto.randomBytes(32).toString("base64url");
-    this.setKv("transferSecret", created);
+    this.setSecret("transferSecret", created);
     return created;
   }
 
-  getHistory(): TransferRecord[] {
-    return this.allJson<TransferRecord>(
-      "SELECT data FROM transfers ORDER BY created_at DESC LIMIT 5000"
-    );
+  getPairingSecret(): string {
+    const existing = this.getSecret<string>("pairingSecret");
+    if (existing) return existing;
+    const created = crypto.randomBytes(32).toString("base64url");
+    this.setSecret("pairingSecret", created);
+    return created;
+  }
+
+  rotatePairingSecret(): string {
+    const created = crypto.randomBytes(32).toString("base64url");
+    this.setSecret("pairingSecret", created);
+    return created;
+  }
+
+  createDeviceTransferKey(deviceId: string): string {
+    const normalized = deviceId.toLowerCase();
+    const key = crypto.randomBytes(32).toString("base64url");
+    this.requireDatabase()
+      .prepare(`
+        INSERT INTO device_keys(device_id, transfer_key, created_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(device_id) DO UPDATE SET
+          transfer_key = excluded.transfer_key,
+          created_at = excluded.created_at
+      `)
+      .run(normalized, protect(this.protector, key), new Date().toISOString());
+    return key;
+  }
+
+  getDeviceTransferKey(deviceId: string): string | null {
+    const row = this.requireDatabase()
+      .prepare("SELECT transfer_key FROM device_keys WHERE device_id = ?")
+      .get(deviceId.toLowerCase()) as { transfer_key: string } | undefined;
+    return row ? unprotect(this.protector, row.transfer_key) : null;
+  }
+
+  deleteDeviceTransferKey(deviceId: string): void {
+    this.requireDatabase()
+      .prepare("DELETE FROM device_keys WHERE device_id = ?")
+      .run(deviceId.toLowerCase());
+  }
+
+  getHistory(limit = 5_000): TransferRecord[] {
+    const bounded = Math.max(1, Math.min(5_000, Math.floor(limit)));
+    const rows = this.requireDatabase()
+      .prepare("SELECT data FROM transfers ORDER BY created_at DESC LIMIT ?")
+      .all(bounded) as Array<{ data: string }>;
+    return rows.map((row) => JSON.parse(row.data) as TransferRecord);
+  }
+
+  getTransferById(id: string): TransferRecord | null {
+    const row = this.requireDatabase()
+      .prepare("SELECT data FROM transfers WHERE id = ?")
+      .get(id) as { data: string } | undefined;
+    if (!row) return null;
+    try {
+      return JSON.parse(row.data) as TransferRecord;
+    } catch {
+      return null;
+    }
   }
 
   async upsertTransfer(record: TransferRecord): Promise<void> {
     this.requireDatabase()
       .prepare(`
-        INSERT INTO transfers(id, created_at, data)
-        VALUES (?, ?, ?)
+        INSERT INTO transfers(id, created_at, sha256, size, status, data)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           created_at = excluded.created_at,
+          sha256 = excluded.sha256,
+          size = excluded.size,
+          status = excluded.status,
           data = excluded.data
       `)
-      .run(record.id, record.createdAt, JSON.stringify(record));
+      .run(
+        record.id,
+        record.createdAt,
+        record.sha256 ?? null,
+        record.size,
+        record.status,
+        JSON.stringify(record)
+      );
     this.requireDatabase().exec(`
       DELETE FROM transfers
       WHERE id NOT IN (
@@ -353,7 +552,7 @@ export class StateStore {
     id: string,
     patch: TransferMetadataPatch
   ): Promise<TransferRecord> {
-    const existing = this.getHistory().find((record) => record.id === id);
+    const existing = this.getTransferById(id);
     if (!existing) throw new Error("Transfer not found.");
     const tags = (patch.tags ?? existing.tags ?? [])
       .map((tag) => String(tag).trim().replace(/\s+/g, " ").slice(0, 32))
@@ -385,10 +584,11 @@ export class StateStore {
   async addTagToTransfers(ids: string[], tag: string): Promise<TransferRecord[]> {
     const normalized = String(tag).trim().replace(/\s+/g, " ").slice(0, 32);
     if (!normalized) throw new Error("Enter a tag first.");
-    const selected = new Set(ids.slice(0, 5_000));
+    const selected = [...new Set(ids.slice(0, 5_000))];
     const updated: TransferRecord[] = [];
-    for (const record of this.getHistory()) {
-      if (!selected.has(record.id)) continue;
+    for (const id of selected) {
+      const record = this.getTransferById(id);
+      if (!record) continue;
       updated.push(
         await this.updateTransferMetadata(record.id, {
           tags: [...(record.tags ?? []), normalized]
@@ -399,16 +599,19 @@ export class StateStore {
   }
 
   findTransferByHash(sha256: string, size: number): TransferRecord | null {
-    const records = this.getHistory();
-    return (
-      records.find(
-        (record) =>
-          record.status === "completed" &&
-          record.sha256 === sha256 &&
-          record.size === size &&
-          record.savedPath
-      ) ?? null
-    );
+    const rows = this.requireDatabase()
+      .prepare(`
+        SELECT data FROM transfers
+        WHERE status = 'completed' AND sha256 = ? AND size = ?
+        ORDER BY created_at DESC
+        LIMIT 10
+      `)
+      .all(sha256, size) as Array<{ data: string }>;
+    for (const row of rows) {
+      const record = JSON.parse(row.data) as TransferRecord;
+      if (record.savedPath) return record;
+    }
+    return null;
   }
 
   async clearHistory(): Promise<void> {
@@ -483,14 +686,19 @@ export class StateStore {
       database
         .prepare("DELETE FROM phone_music_libraries WHERE device_id = ?")
         .run(id);
+      database
+        .prepare("DELETE FROM device_keys WHERE device_id = ?")
+        .run(id.toLowerCase());
       database.exec("COMMIT");
     } catch (error) {
       database.exec("ROLLBACK");
       throw error;
     }
+    this.rotatePairingSecret();
   }
 
   async deleteTrustedDevice(id: string): Promise<void> {
+    this.requireDatabase().prepare("DELETE FROM device_keys WHERE device_id = ?").run(id.toLowerCase());
     this.requireDatabase().prepare("DELETE FROM trusted_devices WHERE id = ?").run(id);
   }
 
@@ -513,11 +721,20 @@ export class StateStore {
   }
 
   getClipboardEntries(): ClipboardEntry[] {
-    const now = Date.now();
-    return this.allJson<ClipboardEntry>(
-      "SELECT data FROM clipboard_entries ORDER BY created_at DESC LIMIT 100"
-    )
-      .filter((entry) => !entry.expiresAt || new Date(entry.expiresAt).getTime() > now)
+    this.purgeExpiredClipboardEntries();
+    const rows = this.requireDatabase()
+      .prepare("SELECT data FROM clipboard_entries ORDER BY created_at DESC")
+      .all() as Array<{ data: string }>;
+    return rows
+      .flatMap((row) => {
+        const json = unprotect(this.protector, row.data);
+        if (json === null) return [];
+        try {
+          return [JSON.parse(json) as ClipboardEntry];
+        } catch {
+          return [];
+        }
+      })
       .sort((left, right) => {
         if (Boolean(left.pinned) !== Boolean(right.pinned)) return left.pinned ? -1 : 1;
         return right.createdAt.localeCompare(left.createdAt);
@@ -526,14 +743,33 @@ export class StateStore {
 
   async addClipboardEntry(entry: ClipboardEntry): Promise<void> {
     this.requireDatabase()
-      .prepare("INSERT OR REPLACE INTO clipboard_entries(id, created_at, data) VALUES (?, ?, ?)")
-      .run(entry.id, entry.createdAt, JSON.stringify(entry));
+      .prepare(`
+        INSERT OR REPLACE INTO clipboard_entries(id, created_at, data, pinned, expires_at)
+        VALUES (?, ?, ?, ?, ?)
+      `)
+      .run(
+        entry.id,
+        entry.createdAt,
+        protect(this.protector, JSON.stringify(entry)),
+        entry.pinned ? 1 : 0,
+        entry.expiresAt ?? null
+      );
+    this.purgeExpiredClipboardEntries();
     this.requireDatabase().exec(`
       DELETE FROM clipboard_entries
-      WHERE id NOT IN (
-        SELECT id FROM clipboard_entries ORDER BY created_at DESC LIMIT 100
+      WHERE pinned = 0 AND id NOT IN (
+        SELECT id FROM clipboard_entries
+        WHERE pinned = 0
+        ORDER BY created_at DESC
+        LIMIT ${MAX_UNPINNED_CLIPBOARD_ENTRIES}
       )
     `);
+  }
+
+  private purgeExpiredClipboardEntries(): void {
+    this.requireDatabase()
+      .prepare("DELETE FROM clipboard_entries WHERE expires_at IS NOT NULL AND expires_at <= ?")
+      .run(new Date().toISOString());
   }
 
   async updateClipboardEntry(
@@ -851,6 +1087,15 @@ export class StateStore {
     }
   }
 
+  /** Separates this PC's restore points from others kept in the same shared folder. */
+  getBackupStoreId(): string {
+    const existing = this.getKv<string>("backupStoreId");
+    if (existing) return existing;
+    const created = crypto.randomUUID();
+    this.setKv("backupStoreId", created);
+    return created;
+  }
+
   getVaultMetadata(): { salt: string; keyCheck: string } | null {
     return this.getKv<{ salt: string; keyCheck: string }>("vaultMetadata");
   }
@@ -860,13 +1105,13 @@ export class StateStore {
   }
 
   getRemoteIdentity(): { roomId: string; secret: string } {
-    const existing = this.getKv<{ roomId: string; secret: string }>("remoteIdentity");
+    const existing = this.getSecret<{ roomId: string; secret: string }>("remoteIdentity");
     if (existing) return existing;
     const created = {
       roomId: crypto.randomBytes(24).toString("base64url"),
       secret: crypto.randomBytes(32).toString("base64url")
     };
-    this.setKv("remoteIdentity", created);
+    this.setSecret("remoteIdentity", created);
     return created;
   }
 
@@ -875,7 +1120,7 @@ export class StateStore {
       roomId: crypto.randomBytes(24).toString("base64url"),
       secret: crypto.randomBytes(32).toString("base64url")
     };
-    this.setKv("remoteIdentity", created);
+    this.setSecret("remoteIdentity", created);
     return created;
   }
 
@@ -922,6 +1167,17 @@ export class StateStore {
     } catch {
       return null;
     }
+  }
+
+  private getSecret<T>(key: string): T | null {
+    const stored = this.getKv<unknown>(key);
+    if (typeof stored !== "string" || !isProtected(stored)) return stored as T | null;
+    const json = unprotect(this.protector, stored);
+    return json === null ? null : (JSON.parse(json) as T);
+  }
+
+  private setSecret(key: string, value: unknown): void {
+    this.setKv(key, this.protector ? protect(this.protector, JSON.stringify(value)) : value);
   }
 
   private setKv(key: string, value: unknown): void {

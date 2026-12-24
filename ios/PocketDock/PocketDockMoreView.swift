@@ -789,6 +789,12 @@ private struct MobileSyncManagementView: View {
                         Label("Choose Files Folder", systemImage: "folder")
                     }
                     Button {
+                        Task { await model.previewSync(profile) }
+                    } label: {
+                        Label("Preview Changes", systemImage: "list.bullet.rectangle")
+                    }
+                    .disabled(model.syncFolderNames[profile.id] == nil)
+                    Button {
                         Task { await model.runSync(profile) }
                     } label: {
                         Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
@@ -873,38 +879,7 @@ struct TransferCenterView: View {
                 )
             } else {
                 ForEach(model.transfers) { transfer in
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            PocketDockFileIcon(filename: transfer.name)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(transfer.name).lineLimit(1)
-                                Text(status(transfer))
-                                    .font(.caption)
-                                    .foregroundStyle(transfer.error == nil ? .secondary : .red)
-                            }
-                            Spacer()
-                            transferAction(transfer)
-                        }
-                        ProgressView(value: transfer.progress)
-                    }
-                    .padding(.vertical, 4)
-                    .swipeActions {
-                        if transfer.error != nil || transfer.paused {
-                            Button {
-                                model.retryTransfer(transfer.id)
-                            } label: {
-                                Label("Resume", systemImage: "play.fill")
-                            }
-                            .tint(.green)
-                        } else if !transfer.completed {
-                            Button {
-                                model.pauseTransfer(transfer.id)
-                            } label: {
-                                Label("Pause", systemImage: "pause.fill")
-                            }
-                            .tint(.orange)
-                        }
-                    }
+                    transferRow(transfer)
                 }
             }
         }
@@ -912,6 +887,41 @@ struct TransferCenterView: View {
         .toolbar {
             if model.transfers.contains(where: \.completed) {
                 Button("Clear Finished") { model.clearFinishedTransfers() }
+            }
+        }
+    }
+
+    private func transferRow(_ transfer: MobileTransfer) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                PocketDockFileIcon(filename: transfer.name)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(transfer.name).lineLimit(1)
+                    Text(status(transfer))
+                        .font(.caption)
+                        .foregroundStyle(transfer.error == nil ? Color.secondary : Color.red)
+                }
+                Spacer()
+                transferAction(transfer)
+            }
+            ProgressView(value: transfer.progress)
+        }
+        .padding(.vertical, 4)
+        .swipeActions {
+            if transfer.error != nil || transfer.paused {
+                Button {
+                    model.retryTransfer(transfer.id)
+                } label: {
+                    Label("Resume", systemImage: "play.fill")
+                }
+                .tint(.green)
+            } else if !transfer.completed {
+                Button {
+                    model.pauseTransfer(transfer.id)
+                } label: {
+                    Label("Pause", systemImage: "pause.fill")
+                }
+                .tint(.orange)
             }
         }
     }

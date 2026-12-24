@@ -31,7 +31,7 @@ struct SavedConnection: Codable, Equatable, Sendable {
         self.deviceId = deviceId
     }
 
-    init(pairingURL: URL) throws {
+    @MainActor init(pairingURL: URL) throws {
         guard
             let components = URLComponents(url: pairingURL, resolvingAgainstBaseURL: false),
             let keyText = components.fragment?
@@ -178,11 +178,18 @@ private struct LegacyConnection: Codable, Sendable {
     let deviceId: UUID
 }
 
+struct EncryptedTransferKeyPayload: Codable, Sendable {
+    let iv: String
+    let payload: String
+    let plainLength: Int
+}
+
 struct PairResponse: Codable, Sendable {
     let token: String
     let refreshToken: String?
     let deviceId: UUID?
     let pcName: String
+    let encryptedTransferKey: EncryptedTransferKeyPayload?
 }
 
 struct PairingServerStatus: Codable, Sendable {
@@ -210,6 +217,9 @@ struct PCStatus: Codable, Sendable {
         let start: String
         let end: String
         let allowedNow: Bool
+        /// Missing on PCs that do not send their pause settings yet.
+        let pauseOnBattery: Bool?
+        let pauseOnMeteredNetwork: Bool?
     }
 
     let pcName: String

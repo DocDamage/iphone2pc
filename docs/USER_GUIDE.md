@@ -126,7 +126,7 @@ On iPhone, Send can select Photos, videos, Files, or a Files folder. Transfers u
 both devices.
 
 On Windows, Send to iPhone accepts the file picker, drag and drop, and Explorer’s
-**Send to iPhone with PocketDock** action. Receive on iPhone decrypts and verifies before opening
+**Send to iPhone with PocketDock** action. A folder is sent as one ZIP file. Receive on iPhone decrypts and verifies before opening
 the normal iOS save/share sheet in the native app or a compatible browser such as Chrome.
 In PocketDock 4, native downloads open in Quick Look first, where Share, AirDrop, Save to Files,
 markup, and media controls remain available.
@@ -147,7 +147,11 @@ In the native iPhone app:
 iOS decides when background processing runs. Keep the PC available and grant Automatic
 backup/sync permission. The PC backup window is enforced by both iPhone backup and Windows watch
 folders. PocketDock pauses when schedule, charging, network, reachability, or thermal conditions
-are unsuitable.
+are unsuitable. The PC's battery and metered-network settings also apply to the iPhone, and
+scheduled restore points wait while the PC runs on battery.
+
+Uploads from the iPhone retry by themselves after a short Wi-Fi interruption and continue from the
+last chunk the PC received.
 
 Use **Back Up Contacts as vCard** for an on-demand, complete-protection `.vcf` export sent through
 the same encrypted, verified upload path.
@@ -161,18 +165,31 @@ the object. Retention keeps recent daily versions plus the configured weekly and
 Restore always writes into a new timestamped `PocketDock Restores` folder and never overwrites
 the current copy. Every stored object is checked before restore.
 
+Use **Choose folder** in Recovery Center to keep new restore points on another drive. Older ones
+stay where they were made and need that drive to restore. Unchanged files are not read again; their
+stored copies are checked again every 30 days. The list of restore points lives on this PC, so the
+folder on the other drive cannot be restored from a different PC.
+
 ## Folder sync
 
 Create a sync profile under Windows **Sync & Backup**. Choose its PC folder, direction, deletion
 policy, and optional extension filter. In the native iPhone app, open Sync, choose a Files folder,
-then tap Sync Now.
+then tap Sync Now. **Preview Changes** lists every file that would be sent, received, kept twice, or
+archived before anything happens.
 
 Two-way sync compares SHA-256 snapshots:
 
 - simultaneous edits preserve the iPhone version as a timestamped conflict copy;
 - deletion propagation uses a recoverable PocketDock Archive when Archive is selected;
 - PC-to-iPhone and iPhone-to-PC modes prevent changes in the opposite direction;
-- symlinks and unsafe paths are ignored or rejected.
+- a PC file replaced by a synced version is first moved to `.pocketdock-archive`;
+- on the first sync, files with the same name but different contents are both kept;
+- symlinks and unsafe paths are ignored or rejected; and
+- files whose names do not work on both devices, files starting with a dot, and files iCloud has
+  not downloaded are skipped and listed in the preview.
+
+Synced files always keep their exact name and folder. Settings for name conflicts, duplicates, and
+organizing received files do not apply to them.
 
 Review the archive before removing it permanently.
 
@@ -275,6 +292,11 @@ AES-256-GCM vault containers; exports are SHA-256 checked.
 
 Use a unique passphrase and store it safely. PocketDock cannot recover it. Removing a vault item
 permanently deletes the encrypted container.
+
+**Back up vault** copies the encrypted vault to a folder you choose. File names are encrypted too.
+To restore on a new PC, open the vault page, enter the vault's passphrase, and choose **Restore a
+backup with this passphrase**. Restoring into an existing vault adds only missing files, and works
+only if the backup came from that same vault.
 
 ## Remote native access
 

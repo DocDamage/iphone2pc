@@ -36,10 +36,11 @@
         <div class="request-queue" id="request-queue"></div>
         <button class="primary-button" id="request-send" disabled>Send to PC</button>
         <div class="form-error" id="request-error" role="alert"></div>
-        <p class="request-privacy">PocketDock does not require an account or cloud storage. Use a paired PocketDock transfer when application-layer AES-256 encryption is required.</p>
+        <p class="request-privacy">PocketDock encrypts file bodies with AES-256-GCM before upload and requires no account or cloud storage.</p>
       </section>
     </main>
     <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+    <script src="/mobile-crypto.js" defer></script>
     <script src="/request.js" defer></script>
   </body>
 </html>

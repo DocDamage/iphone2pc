@@ -51,6 +51,7 @@ final class AppModel: ObservableObject {
     @Published var backupProgress = BackupProgress()
     @Published var contactBackupMessage = ""
     @Published var syncMessage = ""
+    @Published var syncPreview: SyncPreview?
     @Published var isUnlocked = false
     @Published var connectionState: PocketDockConnectionState = .disconnected
     @Published var isRefreshing = false
@@ -2261,8 +2262,40 @@ final class AppModel: ObservableObject {
         guard let client else { return }
         syncMessage = String(localized: "Preparing folder sync…")
         do {
-            try await folderSync.synchronize(profile: profile, client: client) {
-                [weak self] message in
+            let plan = try await folderSync.preview(profile: profile, client: client)
+            if plan.needsReview {
+                syncMessage = String(localized: "Check these changes before syncing.")
+                syncPreview = SyncPreview(profile: profile, plan: plan)
+            } else {
+                await applySync(SyncPreview(profile: profile, plan: plan))
+            }
+        } catch {
+            syncMessage = error.localizedDescription
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func previewSync(_ profile: MobileSyncProfile) async {
+        guard let client else { return }
+        syncMessage = String(localized: "Comparing folders…")
+        do {
+            let plan = try await folderSync.preview(profile: profile, client: client)
+            syncMessage = ""
+            syncPreview = SyncPreview(profile: profile, plan: plan)
+        } catch {
+            syncMessage = error.localizedDescription
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func applySync(_ preview: SyncPreview) async {
+        guard let client else { return }
+        do {
+            try await folderSync.synchronize(
+                profile: preview.profile,
+                client: client,
+                approved: preview.plan
+            ) { [weak self] message in
                 Task { @MainActor in self?.syncMessage = message }
             }
         } catch {
@@ -2292,6 +2325,7 @@ final class AppModel: ObservableObject {
         clipboard = []
         producerPackages = []
         syncProfiles = []
+        syncPreview = nil
         driveEntries = []
         drivePath = ""
         driveDownloadedURL = nil
@@ -2354,7 +2388,8 @@ final class AppModel: ObservableObject {
     private func registerBackgroundBackup() {
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: "com.docdamage.pocketdock.transfer",
-            using: nil
+            // The handler touches main-actor state, so it must run on the main queue.
+            using: .main
         ) { [weak self] task in
             guard let processingTask = task as? BGProcessingTask else {
                 task.setTaskCompleted(success: false)
@@ -2372,7 +2407,7 @@ final class AppModel: ObservableObject {
                 )
                 await self.photoBackup.schedule()
             }
-            processingTask.expirationHandler = {
+            processingTask.expirationHandler = { @Sendable in
                 operation.cancel()
             }
         }

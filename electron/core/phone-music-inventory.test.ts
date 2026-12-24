@@ -11,6 +11,7 @@ import {
   TransferService
 } from "./transfer-service.js";
 import type { TransferEvent } from "./types.js";
+import { signedFetch as fetch } from "./test-support/signed-fetch.js";
 
 interface Harness {
   root: string;
@@ -117,8 +118,10 @@ function encryptedInventory(
   payload: Record<string, unknown>
 ): { body: ArrayBuffer; headers: Record<string, string> } {
   const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
+  const deviceKey = harness.store.getDeviceTransferKey(harness.deviceId);
+  if (!deviceKey) throw new Error("Missing per-device transfer key.");
   const encrypted = encryptTransferChunk(
-    harness.store.getTransferSecret(),
+    deviceKey,
     `music-inventory:${harness.deviceId}`,
     0,
     plaintext

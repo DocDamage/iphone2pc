@@ -68,7 +68,10 @@ describe("SyncService", () => {
 
     await service.updateProfile(profile.id, { direction: "iphone-to-pc" });
     await expect(service.localFilePath(profile.id, "notes.txt")).rejects.toThrow(/does not send/i);
-    expect(await service.manifest(profile.id)).toEqual([]);
+    await writeFile(path.join(syncRoot, "kept.wav"), "kept");
+    expect((await service.manifest(profile.id)).map((entry) => entry.relativePath)).toEqual([
+      "kept.wav"
+    ]);
 
     await service.updateProfile(profile.id, { enabled: false });
     await expect(service.manifest(profile.id)).rejects.toThrow(/disabled/i);

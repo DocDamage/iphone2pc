@@ -13,7 +13,7 @@
     "test": "npm run build && node scripts/smoke.mjs"
   },
   "dependencies": {
-    "ws": "8.21.1"
+    "ws": "8.23.4"
   },
   "devDependencies": {
     "@types/node": "24.1.0",

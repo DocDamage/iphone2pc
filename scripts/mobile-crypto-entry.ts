@@ -1,4 +1,5 @@
 import { gcm } from "@noble/ciphers/aes.js";
+import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { detectIphoneBrowser } from "./mobile-runtime.js";
 
@@ -20,11 +21,16 @@ function decrypt(
   return gcm(key, nonce, aad).decrypt(payload);
 }
 
+function hmacSha256(key: Uint8Array, message: Uint8Array): Uint8Array {
+  return hmac(sha256, key, message);
+}
+
 Object.assign(globalThis, {
   PocketDockCrypto: Object.freeze({
     encrypt,
     decrypt,
     sha256,
+    hmacSha256,
     detectBrowser: detectIphoneBrowser
   })
 });

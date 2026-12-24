@@ -45,24 +45,24 @@
     "archiver": "^8.0.0",
     "brace-expansion": "file:vendor/brace-expansion-compat",
     "bonjour-service": "1.4.3",
-    "concurrently": "^9.2.1",
+    "concurrently": "^9.2.5",
     "cross-env": "^10.1.0",
-    "electron": "43.2.0",
-    "electron-builder": "26.15.3",
-    "electron-updater": "6.8.9",
-    "esbuild": "0.28.1",
-    "express": "5.2.1",
+    "electron": "43.10.1",
+    "electron-builder": "26.18.0",
+    "electron-updater": "6.8.11",
+    "esbuild": "0.28.2",
+    "express": "5.3.0",
     "lucide-react": "1.27.0",
-    "music-metadata": "^11.14.0",
+    "music-metadata": "^11.16.1",
     "png-to-ico": "3.0.2",
     "qrcode": "1.5.4",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "typescript": "7.0.2",
-    "vite": "8.1.5",
-    "vitest": "4.1.10",
-    "wait-on": "^9.0.3",
-    "zod": "4.4.3"
+    "vite": "8.4.5",
+    "vitest": "4.1.12",
+    "wait-on": "^9.5.1",
+    "zod": "4.6.7"
   },
   "build": {
     "appId": "com.docdamage.pocketdock",
@@ -116,9 +116,15 @@
     }
   },
   "dependencies": {
-    "sharp": "^0.35.3"
+    "sharp": "^0.35.6"
   },
   "overrides": {
-    "brace-expansion": "$brace-expansion"
+    "brace-expansion": "$brace-expansion",
+    "minimatch@>=7 <11.0.8": "^11.0.22",
+    "readdir-glob": {
+      "minimatch": "^11.0.22"
+    },
+    "semver@>=7 <7.8.6": "^7.8.6",
+    "tar": "^8.2.0"
   }
 }

@@ -128,7 +128,7 @@ actor PhotoMigrationService {
         to url: URL,
         manager: PHAssetResourceManager
     ) async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let options = PHAssetResourceRequestOptions()
             options.isNetworkAccessAllowed = true
             manager.writeData(for: resource, toFile: url, options: options) { error in
