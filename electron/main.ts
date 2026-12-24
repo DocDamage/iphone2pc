@@ -27,6 +27,7 @@ import QRCode from "qrcode";
 import { StateStore } from "./core/store.js";
 import { TransferService } from "./core/transfer-service.js";
 import { UsbService } from "./core/usb-service.js";
+import { UsbMusicService } from "./core/usb-music-service.js";
 import { UsbDeviceMonitor } from "./core/usb-device-monitor.js";
 import { MusicLibraryService } from "./core/music-library-service.js";
 import {
@@ -83,6 +84,7 @@ let isQuitting = false;
 let store: StateStore;
 let transferService: TransferService;
 let usbService: UsbService;
+let usbMusicService: UsbMusicService;
 let usbDeviceMonitor: UsbDeviceMonitor;
 let musicLibraryService: MusicLibraryService;
 let musicPlaybackService: MusicPlaybackService;
@@ -1008,6 +1010,32 @@ function registerIpc(): void {
       result
     };
   });
+  ipcMain.handle("pocketdock:list-usb-music", () => usbMusicService.listPlaylists());
+  ipcMain.handle("pocketdock:import-usb-music", async (_event, playlistId: string) => {
+    const result = await usbMusicService.importPlaylist(
+      String(playlistId),
+      path.join(store.getSettings().destinationDirectory, "iPhone Music")
+    );
+    const now = new Date().toISOString();
+    await store.upsertTransfer({
+      id: crypto.randomUUID(),
+      fileName:
+        `iPhone music: ${path.basename(result.destination)} (${result.imported} new, ` +
+        `${result.skipped} existing${result.failed ? `, ${result.failed} failed` : ""})`,
+      size: result.bytes,
+      mimeType: "application/x-pocketdock-import",
+      direction: "iphone-to-pc",
+      status: result.failed > 0 && result.imported === 0 ? "failed" : "completed",
+      createdAt: now,
+      completedAt: now,
+      sourceDevice: "iPhone Music over USB",
+      savedPath: result.destination,
+      verified: result.failed === 0,
+      error: result.failed ? result.failures.slice(0, 3).join(" | ") : undefined
+    });
+    await musicLibraryService.refresh();
+    return { snapshot: await getSnapshot(), result };
+  });
   ipcMain.handle("pocketdock:open-apple-devices", () => usbService.openAppleDevices());
   ipcMain.handle("pocketdock:install-explorer-integration", () =>
     registerExplorerIntegration()
@@ -1529,6 +1557,7 @@ initializationPromise = app.whenReady().then(async () => {
 
   transferService = new TransferService(store, mobilePath(), userDataDirectory);
   usbService = new UsbService(windowsScriptsPath());
+  usbMusicService = new UsbMusicService(path.join(userDataDirectory, "usb-music"));
   productivityService = new ProductivityService(
     store,
     path.join(userDataDirectory, "staging"),

@@ -371,6 +371,16 @@ PocketDock has no built-in Google Drive, Dropbox, or OneDrive OAuth. You may cho
 PocketDock writes to the Windows path. The separate sync client or network system handles the
 rest and owns its credentials.
 
+## Copy iPhone music over USB
+
+Connect and unlock the iPhone, then on **USB** choose **Find my music**, pick a playlist or **All
+songs**, and choose **Copy to this PC**. The native iPhone app is not needed. iTunes or Apple Devices
+must be installed, and the iPhone must trust this PC.
+
+Songs are saved with their real titles in **iPhone Music** inside your PocketDock folder. Running it
+again copies only what is missing. Songs that are streamed, copy-protected, or not downloaded are not
+included. PocketDock only reads from the iPhone.
+
 ## Storage Intelligence, diagnostics, and recovery
 
 Settings includes a live System Health Center for network status, destination write access, free

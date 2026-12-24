@@ -92,6 +92,7 @@ import type {
   TransferMetadataPatch,
   TransferStatus,
   UsbDevice,
+  UsbMusicPlaylist,
   VaultItem,
   WatchFolder
 } from "../../electron/core/types";
@@ -136,12 +137,16 @@ export function UsbPage({
   importEnabled,
   onRefresh,
   onImport,
+  onListMusic,
+  onImportMusic,
   onOpenAppleDevices
 }: {
   devices: UsbDevice[];
   importEnabled: boolean;
   onRefresh: () => Promise<ActionStatus>;
   onImport: (id: string) => Promise<ActionStatus>;
+  onListMusic: () => Promise<UsbMusicPlaylist[]>;
+  onImportMusic: (playlistId: string) => Promise<ActionStatus>;
   onOpenAppleDevices: () => Promise<ActionStatus>;
 }) {
   const readyCount = devices.filter((device) => device.dcimDetected).length;
@@ -149,6 +154,9 @@ export function UsbPage({
   const [usbAction, setUsbAction] = useState<string | null>(null);
   const [usbStatus, setUsbStatus] = useState<ActionStatus | null>(null);
   const usbActionInFlight = useRef(false);
+  const [playlists, setPlaylists] = useState<UsbMusicPlaylist[]>([]);
+  const [playlistId, setPlaylistId] = useState("");
+  const selectedPlaylist = playlists.find((playlist) => playlist.id === playlistId);
 
   const runUsbAction = async (
     key: string,
@@ -287,6 +295,54 @@ export function UsbPage({
             ? "Phone recognition and Camera Roll access are separate. A green DCIM stage is required before importing."
             : "The iPhone remains recognized, but USB Camera Roll import is turned off. Enable USB Camera Roll import in Settings to import."}
         </div>
+      </section>
+      <section className="card usb-document-bridge">
+        <div className="usb-document-icon"><Music2 size={25} /></div>
+        <div>
+          <span className="eyebrow">Music from the iPhone Music app</span>
+          <h3>Copy your songs and beats to this PC.</h3>
+          <p>
+            Copies the original audio files stored on the iPhone, with their real titles. Streamed
+            and copy-protected songs are not included. Nothing on the iPhone is changed.
+          </p>
+          {playlists.length > 0 && (
+            <select
+              aria-label="Playlist to copy"
+              value={playlistId}
+              disabled={Boolean(usbAction)}
+              onChange={(event) => setPlaylistId(event.target.value)}
+              style={{ maxWidth: 360 }}
+            >
+              {playlists.map((playlist) => (
+                <option key={playlist.id} value={playlist.id}>
+                  {playlist.name} ({playlist.trackCount})
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+        <button
+          className={selectedPlaylist ? "primary-button" : "secondary-button"}
+          disabled={Boolean(usbAction)}
+          onClick={() => void (selectedPlaylist
+            ? runUsbAction(
+              "music",
+              `Copying ${selectedPlaylist.trackCount} songs from ${selectedPlaylist.name}. Keep the iPhone connected; this can take several minutes…`,
+              () => onImportMusic(selectedPlaylist.id)
+            )
+            : runUsbAction("music", "Reading the iPhone's music list…", async () => {
+              const found = (await onListMusic()).filter((playlist) => playlist.trackCount > 0);
+              setPlaylists(found);
+              setPlaylistId(found[0]?.id ?? "");
+              return found.length
+                ? { tone: "success", message: "Choose a playlist, then copy it to this PC." }
+                : { tone: "info", message: "No songs are stored on this iPhone. Download them in the Music app first." };
+            }))}
+        >
+          {usbAction === "music"
+            ? <RefreshCw className="spin" size={16} />
+            : <Download size={16} />} {usbAction === "music" ? "Working…" : selectedPlaylist ? "Copy to this PC" : "Find my music"}
+        </button>
       </section>
       <section className="card usb-document-bridge">
         <div className="usb-document-icon"><FileUp size={25} /></div>

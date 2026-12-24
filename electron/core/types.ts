@@ -266,6 +266,13 @@ export interface PhoneMusicLibrary {
   files: PhoneDocumentFile[];
 }
 
+/** A playlist whose songs are stored on the connected iPhone. */
+export interface UsbMusicPlaylist {
+  id: string;
+  name: string;
+  trackCount: number;
+}
+
 export interface UsbImportResult {
   imported: number;
   skipped: number;
@@ -617,6 +624,11 @@ export interface PocketDockApi {
   /** Returns a session-scoped stream URL for an eligible completed Gallery transfer. */
   getTransferPlaybackUrl(id: string): Promise<string>;
   importUsbPhotos(deviceId: string): Promise<{
+    snapshot: AppSnapshot;
+    result: UsbImportResult;
+  }>;
+  listUsbMusic(): Promise<UsbMusicPlaylist[]>;
+  importUsbMusic(playlistId: string): Promise<{
     snapshot: AppSnapshot;
     result: UsbImportResult;
   }>;

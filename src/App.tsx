@@ -975,6 +975,18 @@ export default function App() {
                 notify(message, tone);
                 return { message, tone };
               }}
+              onListMusic={() => api.listUsbMusic()}
+              onImportMusic={async (playlistId) => {
+                const response = await api.importUsbMusic(playlistId);
+                setSnapshot(response.snapshot);
+                const { imported, skipped, failed, destination } = response.result;
+                const message =
+                  `${imported} song${imported === 1 ? "" : "s"} copied` +
+                  ` · ${skipped} already present · ${failed} failed. Saved in ${destination}`;
+                const tone = failed ? "error" : "success";
+                notify(message, tone);
+                return { message, tone };
+              }}
               onOpenAppleDevices={async () => {
                 const message = await api.openAppleDevices();
                 notify(message, "info");

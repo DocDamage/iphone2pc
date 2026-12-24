@@ -69,6 +69,9 @@ const api: PocketDockApi = {
     ipcRenderer.invoke("pocketdock:get-transfer-playback-url", id),
   importUsbPhotos: (deviceId: string) =>
     ipcRenderer.invoke("pocketdock:import-usb-photos", deviceId),
+  listUsbMusic: () => ipcRenderer.invoke("pocketdock:list-usb-music"),
+  importUsbMusic: (playlistId: string) =>
+    ipcRenderer.invoke("pocketdock:import-usb-music", playlistId),
   openAppleDevices: () => ipcRenderer.invoke("pocketdock:open-apple-devices"),
   installExplorerIntegration: () =>
     ipcRenderer.invoke("pocketdock:install-explorer-integration"),
